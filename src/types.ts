@@ -52,6 +52,7 @@ export interface MediaSaverSettings {
   useSystemVpn: boolean;
   proxyEnabled: boolean;
   proxyUrl: string;
+  xCookiesConfigured: boolean;
 }
 
 export interface TaskChangedEvent {

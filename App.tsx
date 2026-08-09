@@ -34,9 +34,12 @@ import {
   useColorScheme,
   View,
 } from 'react-native';
+import { WebView } from 'react-native-webview';
 
 import {
   cancelDownload,
+  captureXWebViewCookies,
+  clearXCookies,
   cleanupTasks,
   enqueueDownload,
   getSettings,
@@ -130,10 +133,13 @@ export default function App() {
   const [useSystemVpn, setUseSystemVpn] = useState(true);
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [proxyUrl, setProxyUrl] = useState('');
+  const [xCookiesConfigured, setXCookiesConfigured] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [helpVisible, setHelpVisible] = useState(false);
+  const [xLoginVisible, setXLoginVisible] = useState(false);
+  const [isCapturingXCookies, setIsCapturingXCookies] = useState(false);
   const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const [detailRequest, setDetailRequest] = useState<DetailRequest | null>(null);
   const [taskMenuTask, setTaskMenuTask] = useState<DownloadTask | null>(null);
@@ -172,6 +178,7 @@ export default function App() {
         setUseSystemVpn(settings.useSystemVpn);
         setProxyEnabled(settings.proxyEnabled);
         setProxyUrl(settings.proxyUrl);
+        setXCookiesConfigured(settings.xCookiesConfigured);
       })
       .catch(() => {
         if (mounted) setNotice('读取设置失败，将使用默认配置');
@@ -347,6 +354,39 @@ export default function App() {
     }
   };
 
+  const handleOpenXLogin = () => {
+    if (!nativeReady) {
+      setNotice('当前运行环境没有原生下载模块，无法打开 X 登录');
+      return;
+    }
+
+    setXLoginVisible(true);
+  };
+
+  const handleCompleteXLogin = async () => {
+    setIsCapturingXCookies(true);
+    try {
+      await captureXWebViewCookies();
+      setXCookiesConfigured(true);
+      setXLoginVisible(false);
+      setNotice('X 登录会话已保存，之后可尝试下载需要登录的内容');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '未找到有效的 X 登录会话');
+    } finally {
+      setIsCapturingXCookies(false);
+    }
+  };
+
+  const handleClearXCookies = async () => {
+    try {
+      await clearXCookies();
+      setXCookiesConfigured(false);
+      setNotice('X 登录会话已清除');
+    } catch {
+      setNotice('清除 X 登录会话失败');
+    }
+  };
+
   const handleOpenOriginalUrl = async (url: string) => {
     try {
       await Linking.openURL(url);
@@ -394,8 +434,11 @@ export default function App() {
               useSystemVpn={useSystemVpn}
               proxyEnabled={proxyEnabled}
               proxyUrl={proxyUrl}
+              xCookiesConfigured={xCookiesConfigured}
               nativeReady={nativeReady}
               onChangeSettings={handleSettingsChange}
+              onOpenXLogin={handleOpenXLogin}
+              onClearXCookies={handleClearXCookies}
               onShowDetails={(detail) => setDetailRequest({ kind: 'setting', detail })}
               onShowHelp={() => setHelpVisible(true)}
             />
@@ -410,6 +453,12 @@ export default function App() {
         />
       </View>
 
+      <XLoginDialog
+        visible={xLoginVisible}
+        isSaving={isCapturingXCookies}
+        onClose={() => setXLoginVisible(false)}
+        onComplete={handleCompleteXLogin}
+      />
       <HelpDialog visible={helpVisible} onClose={() => setHelpVisible(false)} />
       <DetailsDialog request={detailRequest} onClose={() => setDetailRequest(null)} onOpenUrl={handleOpenOriginalUrl} />
       <TaskActionSheet
@@ -738,8 +787,11 @@ function SettingsScreen({
   useSystemVpn,
   proxyEnabled,
   proxyUrl,
+  xCookiesConfigured,
   nativeReady,
   onChangeSettings,
+  onOpenXLogin,
+  onClearXCookies,
   onShowDetails,
   onShowHelp,
 }: {
@@ -749,8 +801,11 @@ function SettingsScreen({
   useSystemVpn: boolean;
   proxyEnabled: boolean;
   proxyUrl: string;
+  xCookiesConfigured: boolean;
   nativeReady: boolean;
   onChangeSettings: (patch: Partial<MediaSaverSettings>) => void;
+  onOpenXLogin: () => void;
+  onClearXCookies: () => void;
   onShowDetails: (detail: SettingDetail) => void;
   onShowHelp: () => void;
 }) {
@@ -883,6 +938,39 @@ function SettingsScreen({
                 colors={settingsSwitchColors}
               />
             </ComposeHost>
+          )}
+        />
+        <SettingDivider />
+        <SettingRow
+          title="X 登录会话"
+          description={xCookiesConfigured ? '已登录，可访问需要登录的 X 内容' : '在应用内登录 X 以支持 NSFW 内容'}
+          value={xCookiesConfigured ? '已配置' : '未配置'}
+          onLongPress={() => onShowDetails({
+            title: 'X 登录会话',
+            description: '在应用内 WebView 登录 X，完成后会读取当前 WebView 会话并保存到应用私有目录。X 任务会通过 yt-dlp 的认证会话解析需要登录的内容。',
+            value: xCookiesConfigured ? '已配置' : '未配置',
+          })}
+          trailing={(
+            <View style={styles.settingActionGroup}>
+              <Pressable
+                onPress={onOpenXLogin}
+                style={({ pressed }) => [styles.settingActionButton, pressed && styles.pressedState]}
+                accessibilityRole="button"
+                accessibilityLabel={xCookiesConfigured ? '重新登录 X' : '登录 X'}
+              >
+                <Text style={styles.settingActionText}>{xCookiesConfigured ? '重新登录' : '登录 X'}</Text>
+              </Pressable>
+              {xCookiesConfigured && (
+                <Pressable
+                  onPress={onClearXCookies}
+                  style={({ pressed }) => [styles.settingActionButton, styles.settingActionButtonDanger, pressed && styles.pressedState]}
+                  accessibilityRole="button"
+                  accessibilityLabel="清除 X cookies"
+                >
+                  <Text style={styles.settingActionTextDanger}>清除</Text>
+                </Pressable>
+              )}
+            </View>
           )}
         />
         {proxyEnabled && (
@@ -1173,6 +1261,66 @@ function ClipboardButton({ onPress, fullWidth = false }: { onPress: () => void; 
         <ComposeText color={theme.primary} style={{ typography: 'labelMedium' }}>读取剪贴板</ComposeText>
       </OutlinedButton>
     </ComposeHost>
+  );
+}
+
+function XLoginDialog({
+  visible,
+  isSaving,
+  onClose,
+  onComplete,
+}: {
+  visible: boolean;
+  isSaving: boolean;
+  onClose: () => void;
+  onComplete: () => void;
+}) {
+  return (
+    <Modal visible={visible} animationType="slide" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.xLoginScreen}>
+        <View style={styles.xLoginHeader}>
+          <View style={styles.dialogHeadingCopy}>
+            <Text style={styles.dialogTitle}>登录 X</Text>
+            <Text style={styles.dialogSubtitle}>登录后可解析标记为 NSFW 的内容</Text>
+          </View>
+          <Pressable onPress={onClose} style={styles.dialogCloseButton} accessibilityRole="button" accessibilityLabel="关闭 X 登录">
+            <Text style={styles.dialogCloseText}>×</Text>
+          </Pressable>
+        </View>
+
+        <Text style={styles.xLoginNotice}>
+          请在下方完成 X 登录。登录信息只用于当前设备的下载解析，会话保存在应用私有目录，不会显示或上传到其他服务。
+        </Text>
+
+        <View style={styles.xLoginWebViewContainer}>
+          <WebView
+            source={{ uri: 'https://x.com/i/flow/login' }}
+            style={styles.xLoginWebView}
+            javaScriptEnabled
+            domStorageEnabled
+            sharedCookiesEnabled
+            thirdPartyCookiesEnabled
+            setSupportMultipleWindows={false}
+            startInLoadingState
+          />
+        </View>
+
+        <View style={styles.xLoginActions}>
+          <Pressable onPress={onClose} style={styles.dialogCancelButton} disabled={isSaving} accessibilityRole="button">
+            <Text style={styles.dialogCancelText}>稍后登录</Text>
+          </Pressable>
+          <View style={styles.xLoginConfirmHost}>
+            <PrimaryButton
+              label={isSaving ? '正在保存…' : '完成登录'}
+              icon={ICONS.checkCircle}
+              onPress={onComplete}
+              disabled={isSaving}
+              compact
+            />
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 
@@ -1785,6 +1933,11 @@ function createStyles(currentTheme: AppTheme) {
   settingDescription: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: 3 },
   settingValue: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700' },
   settingValueSmall: { maxWidth: 128, color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 16, fontWeight: '600', textAlign: 'right' },
+  settingActionGroup: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  settingActionButton: { minHeight: 36, paddingHorizontal: spacing.sm, borderRadius: shapes.full, alignItems: 'center', justifyContent: 'center', backgroundColor: currentTheme.primaryContainer },
+  settingActionButtonDanger: { backgroundColor: currentTheme.errorContainer },
+  settingActionText: { color: currentTheme.onPrimaryContainer, fontSize: 11, lineHeight: 16, fontWeight: '700' },
+  settingActionTextDanger: { color: currentTheme.onErrorContainer, fontSize: 11, lineHeight: 16, fontWeight: '700' },
   settingDivider: { height: StyleSheet.hairlineWidth, backgroundColor: currentTheme.surfaceContainerHigh },
   switchHost: { width: 52, height: 32 },
   proxyFieldSection: { paddingVertical: spacing.lg },
@@ -1804,6 +1957,13 @@ function createStyles(currentTheme: AppTheme) {
   aboutText: { color: theme.onPrimaryContainer, fontSize: 12, lineHeight: 18, marginTop: spacing.lg },
   modalBackdrop: { flex: 1, padding: spacing.lg, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(25, 28, 32, 0.48)' },
   dialogCard: { width: '100%', maxWidth: 440, padding: spacing.xl, borderRadius: shapes.extraLarge, backgroundColor: theme.surfaceContainerLowest },
+  xLoginScreen: { flex: 1, paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight ?? 0 : 0, backgroundColor: currentTheme.surface },
+  xLoginHeader: { minHeight: 72, paddingHorizontal: spacing.lg, paddingVertical: spacing.sm, flexDirection: 'row', alignItems: 'center', backgroundColor: currentTheme.surfaceContainerLowest },
+  xLoginNotice: { paddingHorizontal: spacing.lg, paddingVertical: spacing.md, color: currentTheme.onSurfaceVariant, fontSize: 12, lineHeight: 18, backgroundColor: currentTheme.surfaceContainer },
+  xLoginWebViewContainer: { flex: 1, margin: spacing.md, overflow: 'hidden', borderRadius: shapes.large, backgroundColor: currentTheme.surfaceContainerLowest },
+  xLoginWebView: { flex: 1, backgroundColor: currentTheme.surfaceContainerLowest },
+  xLoginActions: { minHeight: 68, paddingHorizontal: spacing.lg, paddingBottom: spacing.md, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', backgroundColor: currentTheme.surfaceContainerLowest },
+  xLoginConfirmHost: { width: 132, height: 44, marginLeft: spacing.sm },
   taskMenuBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(25, 28, 32, 0.48)' },
   taskMenuSheet: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: spacing.lg, paddingBottom: spacing.xl, borderTopLeftRadius: shapes.extraLarge, borderTopRightRadius: shapes.extraLarge, backgroundColor: currentTheme.surfaceContainerLowest },
   taskMenuHandle: { alignSelf: 'center', width: 36, height: 4, marginBottom: spacing.lg, borderRadius: 2, backgroundColor: currentTheme.outlineVariant },

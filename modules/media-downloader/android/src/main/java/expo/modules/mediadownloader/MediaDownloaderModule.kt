@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import android.webkit.CookieManager
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -36,6 +37,7 @@ private const val DELETE_TASKS_BY_DEFAULT_KEY = "deleteTasksByDefault"
 private const val USE_SYSTEM_VPN_KEY = "useSystemVpn"
 private const val PROXY_ENABLED_KEY = "proxyEnabled"
 private const val PROXY_URL_KEY = "proxyUrl"
+private const val X_COOKIES_FILE_NAME = "x-cookies.txt"
 private const val DOWNLOAD_FOLDER = "MediaSaver"
 private const val MAX_HTML_BYTES = 4L * 1024L * 1024L
 private const val MAX_IMAGE_COUNT = 50
@@ -217,6 +219,7 @@ class MediaDownloaderModule : Module() {
         USE_SYSTEM_VPN_KEY to (preferences?.getBoolean(USE_SYSTEM_VPN_KEY, true) ?: true),
         PROXY_ENABLED_KEY to (preferences?.getBoolean(PROXY_ENABLED_KEY, false) ?: false),
         PROXY_URL_KEY to (preferences?.getString(PROXY_URL_KEY, "") ?: ""),
+        "xCookiesConfigured" to hasXCookies(),
       )
     }
 
@@ -232,6 +235,19 @@ class MediaDownloaderModule : Module() {
       (settings[PROXY_URL_KEY] as? String)?.let { editor.putString(PROXY_URL_KEY, it.trim()) }
       editor.apply()
       applyNetworkRoute(readNetworkSettings())
+    }
+
+    AsyncFunction("captureXWebViewCookies") {
+      val normalized = buildXWebViewCookieFile()
+      validateXCookies(normalized)
+      val file = xCookiesFile() ?: throw IllegalStateException("Application context unavailable")
+      file.writeText(normalized)
+    }
+
+    AsyncFunction("clearXCookies") {
+      xCookiesFile()?.delete()
+      CookieManager.getInstance().removeAllCookies(null)
+      CookieManager.getInstance().flush()
     }
 
     AsyncFunction("cleanupTasks") { taskIds: List<String>, deleteFiles: Boolean, deleteRecords: Boolean ->
@@ -914,13 +930,20 @@ class MediaDownloaderModule : Module() {
         request.addOption("--add-header", "Origin:https://www.bilibili.com")
       }
       "x" -> {
-        // The public syndication endpoint avoids the frequently changing X
-        // GraphQL/guest-token path and is enough to obtain public tweet media.
-        // Force IPv4 as some Android networks return EAI_NODATA for X hosts.
+        // Public posts can use syndication. X marks some media as age-restricted
+        // and only exposes those formats to an authenticated session, so pass
+        // the optional private cookies file and let yt-dlp use its logged-in API.
         request.addOption("--user-agent", X_USER_AGENT)
         request.addOption("--add-header", "Referer:https://x.com/")
         request.addOption("--add-header", "Accept-Language:en-US,en;q=0.9")
-        request.addOption("--extractor-args", "twitter:api=syndication")
+        val cookies = xCookiesFile()?.takeIf { it.isFile && it.length() > 0L }
+        if (cookies != null) {
+          request.addOption("--cookies", cookies.absolutePath)
+          request.addOption("--extractor-args", "twitter:api=graphql")
+        } else {
+          request.addOption("--extractor-args", "twitter:api=syndication")
+        }
+        // Force IPv4 as some Android networks return EAI_NODATA for X hosts.
         request.addOption("--force-ipv4")
       }
     }
@@ -959,6 +982,64 @@ class MediaDownloaderModule : Module() {
   private fun shortError(error: Throwable): String {
     return error.message?.lineSequence()?.firstOrNull()?.take(160)
       ?: error::class.java.simpleName
+  }
+
+  private fun xCookiesFile(): File? {
+    return context?.filesDir?.let { File(it, X_COOKIES_FILE_NAME) }
+  }
+
+  private fun hasXCookies(): Boolean {
+    return xCookiesFile()?.let { it.isFile && it.length() > 0L } == true
+  }
+
+  private fun buildXWebViewCookieFile(): String {
+    val cookieManager = CookieManager.getInstance()
+    cookieManager.flush()
+    val lines = linkedMapOf<Pair<String, String>, String>()
+
+    fun appendCookies(domain: String, cookieHeader: String?) {
+      cookieHeader.orEmpty()
+        .split(';')
+        .map(String::trim)
+        .filter { it.isNotBlank() }
+        .forEach { pair ->
+          val separator = pair.indexOf('=')
+          if (separator <= 0) return@forEach
+          val name = pair.substring(0, separator).trim()
+          val value = pair.substring(separator + 1).trim()
+          if (name.isNotBlank() && value.isNotBlank()) {
+            lines[domain to name] = "$domain\tTRUE\t/\tTRUE\t0\t$name\t$value"
+          }
+        }
+    }
+
+    appendCookies(".x.com", cookieManager.getCookie("https://x.com/"))
+    appendCookies(".x.com", cookieManager.getCookie("https://api.x.com/"))
+    appendCookies(".twitter.com", cookieManager.getCookie("https://twitter.com/"))
+    appendCookies(".twitter.com", cookieManager.getCookie("https://api.twitter.com/"))
+
+    return buildString {
+      appendLine("# Netscape HTTP Cookie File")
+      lines.values.forEach(::appendLine)
+    }.trim()
+  }
+
+  private fun validateXCookies(contents: String) {
+    if (contents.isBlank()) {
+      throw IllegalArgumentException("X cookies 文件为空")
+    }
+
+    val firstLine = contents.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
+    if (!firstLine.startsWith("# HTTP Cookie File") && !firstLine.startsWith("# Netscape HTTP Cookie File")) {
+      throw IllegalArgumentException("X cookies 必须是 Netscape/Mozilla cookies.txt 格式")
+    }
+
+    val hasAuthToken = contents.lineSequence().any { line ->
+      !line.startsWith("#") && Regex("(?:^|\\t)auth_token(?:\\t|$)", RegexOption.IGNORE_CASE).containsMatchIn(line)
+    }
+    if (!hasAuthToken) {
+      throw IllegalArgumentException("X cookies 文件中没有找到 auth_token，请导出登录后的 X cookies")
+    }
   }
 
   private fun downloadDirectVideo(taskId: String, task: TaskRecord, mediaUrl: String): List<File> {

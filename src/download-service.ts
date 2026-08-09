@@ -12,6 +12,8 @@ interface NativeMediaDownloader {
   cancelDownload(taskId: string): Promise<void>;
   retryDownload(taskId: string): Promise<void>;
   cleanupTasks(taskIds: string[], deleteFiles: boolean, deleteRecords: boolean): Promise<number>;
+  captureXWebViewCookies(): Promise<void>;
+  clearXCookies(): Promise<void>;
   getSettings(): Promise<MediaSaverSettings>;
   setSettings(settings: Partial<MediaSaverSettings>): Promise<void>;
   listTasks(): Promise<DownloadTask[]>;
@@ -30,6 +32,7 @@ const DEFAULT_SETTINGS: MediaSaverSettings = {
   useSystemVpn: true,
   proxyEnabled: false,
   proxyUrl: '',
+  xCookiesConfigured: false,
 };
 
 export function isNativeDownloaderAvailable(): boolean {
@@ -70,6 +73,22 @@ export async function cleanupTasks(
   }
 
   return nativeModule.cleanupTasks(taskIds, deleteFiles, deleteRecords);
+}
+
+export async function captureXWebViewCookies(): Promise<void> {
+  if (!nativeModule) {
+    throw new Error('DOWNLOADER_NATIVE_MODULE_UNAVAILABLE');
+  }
+
+  return nativeModule.captureXWebViewCookies();
+}
+
+export async function clearXCookies(): Promise<void> {
+  if (!nativeModule) {
+    return;
+  }
+
+  return nativeModule.clearXCookies();
 }
 
 export async function getSettings(): Promise<MediaSaverSettings> {
