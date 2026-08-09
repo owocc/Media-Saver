@@ -816,10 +816,18 @@ class MediaDownloaderModule : Module() {
         .redirectErrorStream(true)
         .apply {
           val nativeLibraryDir = appContext.applicationInfo.nativeLibraryDir
+          val ffmpegLibraryDir = File(
+            appContext.noBackupFilesDir,
+            "youtubedl-android/packages/ffmpeg/usr/lib",
+          )
           val existingLibraryPath = environment()["LD_LIBRARY_PATH"].orEmpty()
-          environment()["LD_LIBRARY_PATH"] = listOf(nativeLibraryDir, existingLibraryPath)
+          environment()["LD_LIBRARY_PATH"] = listOf(
+            ffmpegLibraryDir.absolutePath,
+            nativeLibraryDir,
+            existingLibraryPath,
+          )
             .filter { it.isNotBlank() }
-            .joinToString(":")
+            .joinToString(File.pathSeparator)
         }
         .start()
     } catch (error: Throwable) {
