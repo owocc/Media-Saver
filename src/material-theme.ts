@@ -1,11 +1,51 @@
+import type { MaterialColors } from '@expo/ui/jetpack-compose';
+
+export type AppTheme = {
+  primary: string;
+  onPrimary: string;
+  primaryContainer: string;
+  onPrimaryContainer: string;
+  secondary: string;
+  onSecondary: string;
+  secondaryContainer: string;
+  onSecondaryContainer: string;
+  tertiary: string;
+  onTertiary: string;
+  tertiaryContainer: string;
+  onTertiaryContainer: string;
+  background: string;
+  onBackground: string;
+  surface: string;
+  surfaceContainerLowest: string;
+  surfaceContainerLow: string;
+  surfaceContainer: string;
+  surfaceContainerHigh: string;
+  surfaceContainerHighest: string;
+  surfaceVariant: string;
+  onSurface: string;
+  onSurfaceVariant: string;
+  outline: string;
+  outlineVariant: string;
+  error: string;
+  onError: string;
+  errorContainer: string;
+  onErrorContainer: string;
+  inverseSurface: string;
+  inverseOnSurface: string;
+  success: string;
+  successContainer: string;
+  onSuccessContainer: string;
+  warning: string;
+  warningContainer: string;
+  onWarningContainer: string;
+  isDark: boolean;
+};
+
 /**
- * Material 3 baseline palette for a blue seed.
- *
- * The Android-native controls use the same seed through Expo UI's Host, while
- * React Native surfaces use these roles directly so the whole screen keeps a
- * consistent tonal hierarchy.
+ * Fallback palette used before the native Material You palette is available.
+ * The running app replaces this with createMaterialTheme() on the first render.
  */
-export const materialTheme = {
+export const materialTheme: AppTheme = {
   primary: '#415F91',
   onPrimary: '#FFFFFF',
   primaryContainer: '#D6E3FF',
@@ -43,7 +83,56 @@ export const materialTheme = {
   warning: '#805600',
   warningContainer: '#FFDEA6',
   onWarningContainer: '#291800',
-} as const;
+  isDark: false,
+};
+
+/**
+ * Maps Expo UI's Material You palette to the app's semantic roles.
+ * Material 3 does not define success/warning roles, so tertiary/secondary
+ * tones provide theme-aware status colors while error keeps its native role.
+ */
+export function createMaterialTheme(colors: MaterialColors, isDark: boolean): AppTheme {
+  return {
+    primary: colors.primary,
+    onPrimary: colors.onPrimary,
+    primaryContainer: colors.primaryContainer,
+    onPrimaryContainer: colors.onPrimaryContainer,
+    secondary: colors.secondary,
+    onSecondary: colors.onSecondary,
+    secondaryContainer: colors.secondaryContainer,
+    onSecondaryContainer: colors.onSecondaryContainer,
+    tertiary: colors.tertiary,
+    onTertiary: colors.onTertiary,
+    tertiaryContainer: colors.tertiaryContainer,
+    onTertiaryContainer: colors.onTertiaryContainer,
+    background: colors.background,
+    onBackground: colors.onBackground,
+    surface: colors.surface,
+    surfaceContainerLowest: colors.surfaceContainerLowest,
+    surfaceContainerLow: colors.surfaceContainerLow,
+    surfaceContainer: colors.surfaceContainer,
+    surfaceContainerHigh: colors.surfaceContainerHigh,
+    surfaceContainerHighest: colors.surfaceContainerHighest,
+    surfaceVariant: colors.surfaceVariant,
+    onSurface: colors.onSurface,
+    onSurfaceVariant: colors.onSurfaceVariant,
+    outline: colors.outline,
+    outlineVariant: colors.outlineVariant,
+    error: colors.error,
+    onError: colors.onError,
+    errorContainer: colors.errorContainer,
+    onErrorContainer: colors.onErrorContainer,
+    inverseSurface: colors.inverseSurface,
+    inverseOnSurface: colors.inverseOnSurface,
+    success: colors.tertiary,
+    successContainer: colors.tertiaryContainer,
+    onSuccessContainer: colors.onTertiaryContainer,
+    warning: colors.secondary,
+    warningContainer: colors.secondaryContainer,
+    onWarningContainer: colors.onSecondaryContainer,
+    isDark,
+  };
+}
 
 export const spacing = {
   xs: 4,
@@ -63,7 +152,5 @@ export const shapes = {
   full: 999,
 } as const;
 
-export const nativeHostProps = {
-  colorScheme: 'light' as const,
-  seedColor: materialTheme.primary,
-};
+/** Let Expo UI's Host use the Android system scheme and wallpaper palette. */
+export const nativeHostProps = {} as const;

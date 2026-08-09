@@ -1,5 +1,6 @@
 import { StatusBar } from 'expo-status-bar';
 import * as Clipboard from 'expo-clipboard';
+import { BlurTargetView, BlurView } from 'expo-blur';
 import { useShareIntent } from 'expo-share-intent';
 import {
   Host as ComposeHost,
@@ -8,13 +9,15 @@ import {
   OutlinedButton,
   TextField as ComposeTextField,
   OutlinedTextField,
+  Shape,
   Switch as ComposeSwitch,
   Text as ComposeText,
+  useMaterialColors,
   useNativeState,
   Button as ComposeButton,
 } from '@expo/ui/jetpack-compose';
 import { fillMaxWidth } from '@expo/ui/jetpack-compose/modifiers';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   FlatList,
   Image,
@@ -26,6 +29,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  useColorScheme,
   View,
 } from 'react-native';
 
@@ -45,7 +49,14 @@ import {
   getPlatformColor,
   getPlatformLabel,
 } from './src/link-parser';
-import { materialTheme as theme, nativeHostProps, shapes, spacing } from './src/material-theme';
+import {
+  createMaterialTheme,
+  materialTheme as fallbackTheme,
+  nativeHostProps,
+  shapes,
+  spacing,
+  type AppTheme,
+} from './src/material-theme';
 import type { DownloadTask, ExtractedLink, MediaSaverSettings, SupportedPlatform } from './src/types';
 
 type Tab = 'home' | 'tasks' | 'settings';
@@ -73,12 +84,31 @@ const ACTIVE_TASK_STATUSES: DownloadTask['status'][] = [
   'publishing',
 ];
 
+let theme: AppTheme = fallbackTheme;
+let styles = createStyles(theme);
+let settingsSwitchColors = getSettingsSwitchColors(theme);
+
 type CleanupRequest = {
   kind: 'failed' | 'downloaded';
   taskIds: string[];
 };
 
 export default function App() {
+  const systemColorScheme = useColorScheme();
+  const materialColors = useMaterialColors({ colorScheme: systemColorScheme });
+  const dynamicTheme = useMemo(
+    () => createMaterialTheme(materialColors, systemColorScheme === 'dark'),
+    [materialColors, systemColorScheme],
+  );
+  theme = dynamicTheme;
+  const dynamicStyles = useMemo(() => createStyles(dynamicTheme), [dynamicTheme]);
+  const dynamicSettingsSwitchColors = useMemo(
+    () => getSettingsSwitchColors(dynamicTheme),
+    [dynamicTheme],
+  );
+  styles = dynamicStyles;
+  settingsSwitchColors = dynamicSettingsSwitchColors;
+
   const [activeTab, setActiveTab] = useState<Tab>('home');
   const [input, setInput] = useState('');
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
@@ -94,6 +124,7 @@ export default function App() {
   const [helpVisible, setHelpVisible] = useState(false);
   const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const processedShareRef = useRef<string | null>(null);
+  const blurTargetRef = useRef<View | null>(null);
   const nativeReady = isNativeDownloaderAvailable();
 
   const shareIntent = useShareIntent({
@@ -289,9 +320,9 @@ export default function App() {
 
   return (
     <View style={styles.safeArea}>
-      <StatusBar style="dark" />
+      <StatusBar style={theme.isDark ? 'light' : 'dark'} />
       <View style={styles.appShell}>
-        <View style={styles.content}>
+        <BlurTargetView ref={blurTargetRef} style={styles.content}>
           {activeTab === 'home' && (
             <HomeScreen
               input={input}
@@ -328,9 +359,14 @@ export default function App() {
               onShowHelp={() => setHelpVisible(true)}
             />
           )}
-        </View>
+        </BlurTargetView>
 
-        <AppNavigationBar activeTab={activeTab} activeTaskCount={activeTasks.length + failedTasks.length} onChangeTab={setActiveTab} />
+        <AppNavigationBar
+          activeTab={activeTab}
+          activeTaskCount={activeTasks.length + failedTasks.length}
+          onChangeTab={setActiveTab}
+          blurTarget={blurTargetRef}
+        />
       </View>
 
       <HelpDialog visible={helpVisible} onClose={() => setHelpVisible(false)} />
@@ -374,10 +410,10 @@ function HomeScreen({
       <ScrollView contentContainerStyle={styles.centeredHomeContent} keyboardShouldPersistTaps="handled">
         <View style={styles.centeredHomeColumn}>
           <Image
-            source={require('./assets/mediasaver-icon-green.png')}
-            style={styles.homeLogo}
+            source={require('./assets/mediasaver-wordmark-sticker.png')}
+            style={styles.homeWordmark}
             resizeMode="contain"
-            accessibilityLabel="MediaSaver Logo"
+            accessibilityLabel="MediaSaver"
           />
 
           <View style={styles.minimalInputBlock}>
@@ -385,8 +421,8 @@ function HomeScreen({
               <ComposeTextField
                 value={nativeInputState}
                 onValueChange={onChangeInput}
-                minLines={6}
-                maxLines={8}
+                singleLine
+                shape={Shape.Pill({})}
                 keyboardOptions={{
                   capitalization: 'none',
                   autoCorrectEnabled: false,
@@ -399,8 +435,10 @@ function HomeScreen({
                   unfocusedTextColor: theme.onSurface,
                   focusedContainerColor: theme.surfaceContainerHigh,
                   unfocusedContainerColor: theme.surfaceContainerHigh,
-                  focusedIndicatorColor: theme.primary,
+                  focusedIndicatorColor: theme.surfaceContainerHigh,
                   unfocusedIndicatorColor: theme.surfaceContainerHigh,
+                  disabledIndicatorColor: theme.surfaceContainerHigh,
+                  errorIndicatorColor: theme.surfaceContainerHigh,
                   focusedLabelColor: theme.primary,
                   unfocusedLabelColor: theme.onSurfaceVariant,
                   focusedPlaceholderColor: theme.onSurfaceVariant,
@@ -768,14 +806,16 @@ function SettingsScreen({
   );
 }
 
-const settingsSwitchColors = {
-  checkedThumbColor: theme.onPrimary,
-  checkedTrackColor: theme.primary,
-  checkedBorderColor: theme.primary,
-  uncheckedThumbColor: theme.outline,
-  uncheckedTrackColor: theme.surfaceContainerHighest,
-  uncheckedBorderColor: theme.outline,
-};
+function getSettingsSwitchColors(currentTheme: AppTheme) {
+  return {
+    checkedThumbColor: currentTheme.onPrimary,
+    checkedTrackColor: currentTheme.primary,
+    checkedBorderColor: currentTheme.primary,
+    uncheckedThumbColor: currentTheme.outline,
+    uncheckedTrackColor: currentTheme.surfaceContainerHighest,
+    uncheckedBorderColor: currentTheme.outline,
+  };
+}
 
 function ProxyUrlField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const nativeInputState = useNativeState(value);
@@ -874,10 +914,12 @@ function AppNavigationBar({
   activeTab,
   activeTaskCount,
   onChangeTab,
+  blurTarget,
 }: {
   activeTab: Tab;
   activeTaskCount: number;
   onChangeTab: (tab: Tab) => void;
+  blurTarget: RefObject<View | null>;
 }) {
   const items: Array<{ tab: Tab; label: string; icon: number }> = [
     { tab: 'home', label: '下载', icon: ICONS.home },
@@ -888,6 +930,18 @@ function AppNavigationBar({
   return (
     <View style={styles.navigationOverlay} pointerEvents="box-none">
       <View style={styles.floatingNavigationBar}>
+        <BlurView
+          blurTarget={blurTarget}
+          blurMethod="dimezisBlurView"
+          tint={theme.isDark ? 'dark' : 'light'}
+          intensity={48}
+          blurReductionFactor={2}
+          style={StyleSheet.absoluteFill}
+        />
+        <View
+          pointerEvents="none"
+          style={[styles.floatingNavigationTint, { backgroundColor: withAlpha(theme.surfaceContainerHigh, 'A6') }]}
+        />
         {items.map((item) => {
           const selected = activeTab === item.tab;
           const showBadge = item.tab === 'tasks' && activeTaskCount > 0;
@@ -1208,16 +1262,17 @@ function getTaskStatusText(status: DownloadTask['status']): string {
 }
 
 function withAlpha(color: string, alpha: string) {
-  return color.length === 7 ? `${color}${alpha}` : color;
+  return color.startsWith('#') && color.length >= 7 ? `${color.slice(0, 7)}${alpha}` : color;
 }
 
-const styles = StyleSheet.create({
+function createStyles(currentTheme: AppTheme) {
+  return StyleSheet.create({
   safeArea: {
     flex: 1,
     paddingTop: Platform.OS === 'android' ? RNStatusBar.currentHeight ?? 0 : 0,
-    backgroundColor: theme.background,
+    backgroundColor: currentTheme.background,
   },
-  appShell: { flex: 1, backgroundColor: theme.background },
+  appShell: { flex: 1, backgroundColor: currentTheme.background },
   flex: { flex: 1 },
   content: { flex: 1 },
   topAppBar: {
@@ -1255,15 +1310,16 @@ const styles = StyleSheet.create({
   connectionText: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, fontWeight: '600' },
   centeredHomeContent: {
     flexGrow: 1,
-    justifyContent: 'center',
+    justifyContent: 'flex-start',
     alignItems: 'center',
     paddingHorizontal: spacing.lg,
-    paddingVertical: spacing.xl,
+    paddingTop: 150,
+    paddingBottom: spacing.xl,
   },
   centeredHomeColumn: { width: '100%', maxWidth: 520, alignItems: 'center' },
-  homeLogo: { width: 112, height: 112, borderRadius: 28, marginBottom: spacing.xl, backgroundColor: theme.surfaceContainerLowest },
+  homeWordmark: { width: '100%', maxWidth: 340, height: 170, marginBottom: spacing.xl },
   minimalInputBlock: { width: '100%' },
-  filledTextFieldHost: { width: '100%', height: 176 },
+  filledTextFieldHost: { width: '100%', height: 56 },
   minimalActionsRow: { marginTop: spacing.sm, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   homeContent: { padding: spacing.lg, paddingBottom: spacing.xxl },
   heroCard: {
@@ -1343,11 +1399,12 @@ const styles = StyleSheet.create({
   linkUrl: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: 2 },
   noticeCard: { minHeight: 56, marginTop: spacing.md, padding: spacing.md, borderRadius: shapes.medium, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.warningContainer },
   noticeText: { flex: 1, color: theme.onWarningContainer, fontSize: 13, lineHeight: 18, marginLeft: spacing.sm },
-  navigationOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 88, paddingHorizontal: spacing.sm, paddingBottom: spacing.sm, alignItems: 'center', justifyContent: 'flex-end', zIndex: 10, elevation: 10 },
-  floatingNavigationBar: { alignSelf: 'center', maxWidth: '100%', height: 60, padding: 4, borderRadius: 30, borderWidth: 1, borderColor: 'rgba(196, 198, 208, 0.76)', flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(231, 232, 238, 0.94)', elevation: 6, shadowColor: '#191C20', shadowOpacity: 0.12, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } },
+  navigationOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 88, paddingHorizontal: spacing.sm, paddingBottom: spacing.sm, alignItems: 'center', justifyContent: 'flex-end', zIndex: 10 },
+  floatingNavigationBar: { alignSelf: 'center', maxWidth: '100%', marginHorizontal: spacing.sm, height: 60, padding: 4, borderRadius: 30, borderWidth: 1, borderColor: currentTheme.outlineVariant, overflow: 'hidden', flexDirection: 'row', alignItems: 'center' },
+  floatingNavigationTint: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
   floatingNavigationItem: { position: 'relative', flexGrow: 0, flexShrink: 0, minWidth: 92, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs },
   floatingNavigationItemSelected: { backgroundColor: theme.primaryContainer },
-  floatingNavigationLabel: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, fontWeight: '600', marginTop: 1 },
+  floatingNavigationLabel: { color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 14, fontWeight: '700', marginTop: 1 },
   floatingNavigationLabelSelected: { color: theme.onPrimaryContainer, fontWeight: '700' },
   floatingNavigationBadge: { position: 'absolute', top: 1, right: 8, minWidth: 17, height: 17, paddingHorizontal: 4, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.error },
   floatingNavigationBadgeText: { color: theme.onError, fontSize: 10, lineHeight: 13, fontWeight: '700' },
@@ -1436,4 +1493,5 @@ const styles = StyleSheet.create({
   dialogCancelButton: { minHeight: 44, paddingHorizontal: spacing.lg, alignItems: 'center', justifyContent: 'center' },
   dialogCancelText: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700' },
   dialogConfirmHost: { width: 132, height: 44, marginLeft: spacing.sm },
-});
+  });
+}

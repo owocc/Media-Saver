@@ -6,7 +6,7 @@
     "scheme": "mediasaver",
     "orientation": "portrait",
     "icon": "./assets/mediasaver-icon-green.png",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.owocc.mediasaver"
