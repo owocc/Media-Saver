@@ -32,6 +32,8 @@ private const val BILIBILI_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 private const val BILIBILI_REFERER = "https://www.bilibili.com/"
 private const val BILIBILI_API_ACCEPT = "application/json, text/plain, */*"
+private const val X_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Mobile Safari/537.36"
 private const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Android) MediaSaver/1.0"
 private const val DEFAULT_ACCEPT = "text/html,image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
 private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "avif")
@@ -124,6 +126,7 @@ class MediaDownloaderModule : Module() {
   private val runningThreads = ConcurrentHashMap<String, Thread>()
   private val executor: ExecutorService = Executors.newFixedThreadPool(2)
   private var initialized = false
+  private var ytdlpUpdateAttempted = false
   private var context: Context? = null
 
   private val downloadDirectory: File
@@ -297,7 +300,8 @@ class MediaDownloaderModule : Module() {
 
         // Some public posts are image-only and are not exposed as a video by yt-dlp.
         // A small HTML/OG-image fallback keeps those posts useful without cookies.
-        if (task.platform != "douyin" && task.platform != "bilibili") {
+        if (task.platform != "douyin" && task.platform != "bilibili" &&
+          (task.platform != "x" || !isXNetworkFailure(error))) {
           val imageUrls = runCatching { resolveImageUrls(task.url, task.platform) }.getOrDefault(emptyList())
           if (imageUrls.isNotEmpty()) {
             val output = downloadImages(taskId, task, imageUrls)
@@ -316,7 +320,7 @@ class MediaDownloaderModule : Module() {
       updateTask(taskId) {
         it.status = "failed"
         it.errorCode = "DOWNLOAD_FAILED"
-        it.errorMessage = error.message?.lineSequence()?.firstOrNull()?.take(180) ?: "下载失败"
+        it.errorMessage = userFacingError(error)
       }
     } finally {
       runningIds.remove(taskId)
@@ -329,6 +333,7 @@ class MediaDownloaderModule : Module() {
     val startedAt = System.currentTimeMillis()
 
     val infoRequest = YoutubeDLRequest(task.url).apply {
+      addOption("--no-warnings")
       addYoutubeDlPlatformHeaders(this, task)
     }
     val info = YoutubeDL.getInstance().getInfo(infoRequest)
@@ -347,6 +352,7 @@ class MediaDownloaderModule : Module() {
       addOption("--newline")
       addOption("--merge-output-format", "mp4")
       addOption("--print", "after_move:filepath")
+      addOption("--no-warnings")
       addOption("-f", format)
       addOption("-o", outputTemplate)
       addYoutubeDlPlatformHeaders(this, task)
@@ -813,7 +819,40 @@ class MediaDownloaderModule : Module() {
         request.addOption("--add-header", "Referer:$BILIBILI_REFERER")
         request.addOption("--add-header", "Origin:https://www.bilibili.com")
       }
+      "x" -> {
+        // The public syndication endpoint avoids the frequently changing X
+        // GraphQL/guest-token path and is enough to obtain public tweet media.
+        // Force IPv4 as some Android networks return EAI_NODATA for X hosts.
+        request.addOption("--user-agent", X_USER_AGENT)
+        request.addOption("--add-header", "Referer:https://x.com/")
+        request.addOption("--add-header", "Accept-Language:en-US,en;q=0.9")
+        request.addOption("--extractor-args", "twitter:api=syndication")
+        request.addOption("--force-ipv4")
+      }
     }
+  }
+
+  private fun isXNetworkFailure(error: Throwable): Boolean {
+    return generateSequence(error) { it.cause }
+      .mapNotNull { it.message }
+      .any { message ->
+        message.contains("Unable to download JSON metadata", ignoreCase = true) ||
+          message.contains("No address associated with hostname", ignoreCase = true) ||
+          message.contains("Could not retrieve guest token", ignoreCase = true) ||
+          message.contains("Error(s) while querying API", ignoreCase = true) ||
+          message.contains("HTTP Error", ignoreCase = true)
+      }
+  }
+
+  private fun userFacingError(error: Throwable): String {
+    val message = error.message?.lineSequence()?.firstOrNull().orEmpty()
+    if (message.contains("No address associated with hostname", ignoreCase = true) ||
+      message.contains("Connection refused", ignoreCase = true) ||
+      message.contains("Network is unreachable", ignoreCase = true) ||
+      message.contains("timed out", ignoreCase = true)) {
+      return "X 解析失败：当前网络无法访问 X 服务，请切换网络或代理后重试"
+    }
+    return message.take(180).ifBlank { "下载失败" }
   }
 
   private fun shortError(error: Throwable): String {
@@ -1301,8 +1340,19 @@ class MediaDownloaderModule : Module() {
     synchronized(this) {
       if (initialized) return
       val appContext = context ?: throw IllegalStateException("Application context unavailable")
-      YoutubeDL.getInstance().init(appContext)
+      val youtubeDL = YoutubeDL.getInstance()
+      youtubeDL.init(appContext)
       FFmpeg.getInstance().init(appContext)
+
+      // Platform extractors, especially X/Twitter, change more often than the
+      // Android wrapper. Keep the persisted yt-dlp binary current when the
+      // device is online, while retaining the bundled version for offline use.
+      if (!ytdlpUpdateAttempted) {
+        ytdlpUpdateAttempted = true
+        runCatching {
+          youtubeDL.updateYoutubeDL(appContext, YoutubeDL.UpdateChannel.STABLE)
+        }
+      }
       initialized = true
     }
   }

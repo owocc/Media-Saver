@@ -28,6 +28,7 @@ The APK is generated at `android/app/build/outputs/apk/debug/app-debug.apk`. The
 - Douyin uses a structured resolver inspired by [`parse-video`](https://github.com/wujunwei928/parse-video) and [`Mori`](https://github.com/coflyn/Mori): short-link redirects are resolved first, then `window._ROUTER_DATA` is used to distinguish video streams from image posts.
 - Video path uses the open-source [`youtubedl-android`](https://github.com/yausername/youtubedl-android) library with bundled FFmpeg, no playlist mode, and a maximum height of 1080p.
 - Direct image links are saved directly; Douyin image posts use their structured `download_url_list`/`url_list`, while other public image pages use `og:image` / platform CDN fallback parsing.
+- X/Twitter public posts use yt-dlp's syndication API path; if the current network blocks X domains, the task reports a network error and does not save the post thumbnail as a video.
 - Files are written to `Download/MediaSaver` and task state is persisted locally.
 
-Only download content you have permission to save. The current resolver is intentionally public-content-only and does not use account cookies. Platform extractors can change, so the yt-dlp core should be updated manually when a platform changes.
+Only download content you have permission to save. The current resolver is intentionally public-content-only and does not use account cookies. The first native download checks for a newer stable yt-dlp binary and keeps the bundled version when the device is offline, so platform extractor fixes can arrive without rebuilding the app.
