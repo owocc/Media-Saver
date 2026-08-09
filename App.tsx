@@ -1,4 +1,5 @@
 import { StatusBar } from 'expo-status-bar';
+import * as Clipboard from 'expo-clipboard';
 import { useShareIntent } from 'expo-share-intent';
 import {
   Host as ComposeHost,
@@ -18,6 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
   KeyboardAvoidingView,
+  Modal,
   StatusBar as RNStatusBar,
   Platform,
   Pressable,
@@ -29,10 +31,13 @@ import {
 
 import {
   cancelDownload,
+  cleanupTasks,
   enqueueDownload,
+  getSettings,
   isNativeDownloaderAvailable,
   listTasks,
   retryDownload,
+  saveSettings,
   subscribeToTasks,
 } from './src/download-service';
 import {
@@ -41,7 +46,7 @@ import {
   getPlatformLabel,
 } from './src/link-parser';
 import { materialTheme as theme, nativeHostProps, shapes, spacing } from './src/material-theme';
-import type { DownloadTask, ExtractedLink, SupportedPlatform } from './src/types';
+import type { DownloadTask, ExtractedLink, MediaSaverSettings, SupportedPlatform } from './src/types';
 
 type Tab = 'home' | 'tasks' | 'settings';
 
@@ -60,15 +65,34 @@ const ICONS = {
   error: require('./assets/icons/error.xml') as number,
 };
 
-const PLATFORM_ORDER: SupportedPlatform[] = ['douyin', 'bilibili', 'x', 'youtube'];
+const ACTIVE_TASK_STATUSES: DownloadTask['status'][] = [
+  'queued',
+  'resolving',
+  'downloading',
+  'merging',
+  'publishing',
+];
+
+type CleanupRequest = {
+  kind: 'failed' | 'downloaded';
+  taskIds: string[];
+};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>('home');
   const [input, setInput] = useState('');
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
   const [includeThumbnail, setIncludeThumbnail] = useState(false);
+  const [deleteFilesByDefault, setDeleteFilesByDefault] = useState(false);
+  const [deleteTasksByDefault, setDeleteTasksByDefault] = useState(false);
+  const [useSystemVpn, setUseSystemVpn] = useState(true);
+  const [proxyEnabled, setProxyEnabled] = useState(false);
+  const [proxyUrl, setProxyUrl] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isCleaning, setIsCleaning] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [helpVisible, setHelpVisible] = useState(false);
+  const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
   const processedShareRef = useRef<string | null>(null);
   const nativeReady = isNativeDownloaderAvailable();
 
@@ -91,6 +115,27 @@ export default function App() {
       });
     });
   }, [refreshTasks]);
+
+  useEffect(() => {
+    let mounted = true;
+    void getSettings()
+      .then((settings) => {
+        if (!mounted) return;
+        setIncludeThumbnail(settings.includeThumbnail);
+        setDeleteFilesByDefault(settings.deleteFilesByDefault);
+        setDeleteTasksByDefault(settings.deleteTasksByDefault);
+        setUseSystemVpn(settings.useSystemVpn);
+        setProxyEnabled(settings.proxyEnabled);
+        setProxyUrl(settings.proxyUrl);
+      })
+      .catch(() => {
+        if (mounted) setNotice('读取设置失败，将使用默认配置');
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const enqueueLinks = useCallback(
     async (links: ExtractedLink[], trigger: 'share' | 'paste') => {
@@ -146,10 +191,9 @@ export default function App() {
     shareIntent.resetShareIntent();
   }, [enqueueLinks, shareIntent]);
 
-  const activeTasks = useMemo(
-    () => tasks.filter((task) => !['completed', 'canceled'].includes(task.status)),
-    [tasks],
-  );
+  const activeTasks = useMemo(() => tasks.filter((task) => ACTIVE_TASK_STATUSES.includes(task.status)), [tasks]);
+
+  const failedTasks = useMemo(() => tasks.filter((task) => task.status === 'failed'), [tasks]);
 
   const completedTasks = useMemo(
     () => tasks.filter((task) => ['completed', 'partial'].includes(task.status)),
@@ -173,6 +217,73 @@ export default function App() {
       await retryDownload(task.id);
     } catch {
       setNotice('重试任务失败');
+    }
+  };
+
+  const handleRetryAllFailed = async () => {
+    if (failedTasks.length === 0) return;
+
+    setNotice(null);
+    try {
+      await Promise.all(failedTasks.map((task) => retryDownload(task.id)));
+      setNotice(`已重新加入 ${failedTasks.length} 个失败任务`);
+    } catch {
+      setNotice('批量重试失败，请稍后重试');
+    }
+  };
+
+  const handleCleanupConfirm = async (deleteFiles: boolean, deleteRecords: boolean) => {
+    if (!cleanupRequest) return;
+    if (!deleteFiles && !deleteRecords) {
+      setNotice('请至少选择删除文件或任务记录');
+      return;
+    }
+
+    setIsCleaning(true);
+    try {
+      const count = await cleanupTasks(cleanupRequest.taskIds, deleteFiles, deleteRecords);
+      await refreshTasks();
+      setCleanupRequest(null);
+      setNotice(
+        deleteFiles && deleteRecords
+          ? `已清理 ${count} 个任务及其文件`
+          : deleteFiles
+            ? `已删除 ${count} 个任务的下载文件`
+            : `已清理 ${count} 条任务记录`,
+      );
+    } catch {
+      setNotice('清理任务失败，请稍后重试');
+    } finally {
+      setIsCleaning(false);
+    }
+  };
+
+  const handleSettingsChange = async (patch: Partial<MediaSaverSettings>) => {
+    if (patch.includeThumbnail !== undefined) setIncludeThumbnail(patch.includeThumbnail);
+    if (patch.deleteFilesByDefault !== undefined) setDeleteFilesByDefault(patch.deleteFilesByDefault);
+    if (patch.deleteTasksByDefault !== undefined) setDeleteTasksByDefault(patch.deleteTasksByDefault);
+    if (patch.useSystemVpn !== undefined) setUseSystemVpn(patch.useSystemVpn);
+    if (patch.proxyEnabled !== undefined) setProxyEnabled(patch.proxyEnabled);
+    if (patch.proxyUrl !== undefined) setProxyUrl(patch.proxyUrl);
+
+    try {
+      await saveSettings(patch);
+    } catch {
+      setNotice('保存设置失败');
+    }
+  };
+
+  const handleReadClipboard = async () => {
+    try {
+      const clipboardText = await Clipboard.getStringAsync();
+      if (!clipboardText.trim()) {
+        setNotice('剪贴板没有可读取的内容');
+        return;
+      }
+      setInput(clipboardText);
+      setNotice(null);
+    } catch {
+      setNotice('读取剪贴板失败');
     }
   };
 
@@ -211,29 +322,50 @@ export default function App() {
               notice={notice}
               onChangeInput={setInput}
               onSubmit={handlePaste}
-              onShowTasks={() => setActiveTab('tasks')}
+              onReadClipboard={handleReadClipboard}
+              onShowHelp={() => setHelpVisible(true)}
             />
           )}
           {activeTab === 'tasks' && (
             <TasksScreen
               activeTasks={activeTasks}
+              failedTasks={failedTasks}
               completedTasks={completedTasks}
               onCancel={handleCancel}
               onRetry={handleRetry}
+              onRetryAllFailed={handleRetryAllFailed}
+              onDeleteFailed={() => setCleanupRequest({ kind: 'failed', taskIds: failedTasks.map((task) => task.id) })}
+              onDeleteDownloaded={() => setCleanupRequest({ kind: 'downloaded', taskIds: completedTasks.map((task) => task.id) })}
               onRefresh={refreshTasks}
             />
           )}
           {activeTab === 'settings' && (
             <SettingsScreen
               includeThumbnail={includeThumbnail}
+              deleteFilesByDefault={deleteFilesByDefault}
+              deleteTasksByDefault={deleteTasksByDefault}
+              useSystemVpn={useSystemVpn}
+              proxyEnabled={proxyEnabled}
+              proxyUrl={proxyUrl}
               nativeReady={nativeReady}
-              onChangeThumbnail={setIncludeThumbnail}
+              onChangeSettings={handleSettingsChange}
+              onShowHelp={() => setHelpVisible(true)}
             />
           )}
         </View>
 
-        <AppNavigationBar activeTab={activeTab} activeTaskCount={activeTasks.length} onChangeTab={setActiveTab} />
+        <AppNavigationBar activeTab={activeTab} activeTaskCount={activeTasks.length + failedTasks.length} onChangeTab={setActiveTab} />
       </View>
+
+      <HelpDialog visible={helpVisible} onClose={() => setHelpVisible(false)} />
+      <CleanupDialog
+        request={cleanupRequest}
+        deleteFilesByDefault={deleteFilesByDefault}
+        deleteTasksByDefault={deleteTasksByDefault}
+        isCleaning={isCleaning}
+        onClose={() => setCleanupRequest(null)}
+        onConfirm={handleCleanupConfirm}
+      />
     </View>
   );
 }
@@ -244,14 +376,16 @@ function HomeScreen({
   notice,
   onChangeInput,
   onSubmit,
-  onShowTasks,
+  onReadClipboard,
+  onShowHelp,
 }: {
   input: string;
   isSubmitting: boolean;
   notice: string | null;
   onChangeInput: (value: string) => void;
   onSubmit: () => void;
-  onShowTasks: () => void;
+  onReadClipboard: () => void;
+  onShowHelp: () => void;
 }) {
   const links = useMemo(() => extractSupportedLinks(input), [input]);
   const nativeInputState = useNativeState(input);
@@ -280,9 +414,6 @@ function HomeScreen({
           <Text style={styles.heroDescription}>
             分享链接或粘贴完整文案，MediaSaver 会自动识别并加入本地下载队列。
           </Text>
-          <View style={styles.platformRow}>
-            {PLATFORM_ORDER.map((platform) => <PlatformChip key={platform} platform={platform} compact />)}
-          </View>
         </View>
 
         <View style={styles.sectionHeading}>
@@ -294,6 +425,10 @@ function HomeScreen({
         </View>
 
         <View style={styles.inputCard}>
+          <View style={styles.inputCardHeader}>
+            <Text style={styles.inputCardTitle}>分享文案或链接</Text>
+            <ClipboardButton onPress={onReadClipboard} />
+          </View>
           <ComposeHost
             {...nativeHostProps}
             style={styles.nativeTextFieldHost}
@@ -374,17 +509,7 @@ function HomeScreen({
 
         {notice && <InlineNotice message={notice} />}
 
-        <SecondaryButton label="查看下载任务" icon={ICONS.list} onPress={onShowTasks} />
-
-        <View style={styles.tipCard}>
-          <View style={styles.tipIconContainer}>
-            <NativeIcon source={ICONS.info} tint={theme.primary} />
-          </View>
-          <View style={styles.tipCopy}>
-            <Text style={styles.tipTitle}>分享文案也可以</Text>
-            <Text style={styles.tipText}>文字、标签和链接混在一起没关系，应用只会提取支持的平台地址。</Text>
-          </View>
-        </View>
+        <SecondaryButton label="使用帮助" icon={ICONS.info} onPress={onShowHelp} />
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -392,18 +517,26 @@ function HomeScreen({
 
 function TasksScreen({
   activeTasks,
+  failedTasks,
   completedTasks,
   onCancel,
   onRetry,
+  onRetryAllFailed,
+  onDeleteFailed,
+  onDeleteDownloaded,
   onRefresh,
 }: {
   activeTasks: DownloadTask[];
+  failedTasks: DownloadTask[];
   completedTasks: DownloadTask[];
   onCancel: (task: DownloadTask) => void;
   onRetry: (task: DownloadTask) => void;
+  onRetryAllFailed: () => void;
+  onDeleteFailed: () => void;
+  onDeleteDownloaded: () => void;
   onRefresh: () => void;
 }) {
-  const taskData = [...activeTasks, ...completedTasks];
+  const taskData = [...activeTasks, ...failedTasks, ...completedTasks];
 
   return (
     <FlatList
@@ -413,21 +546,59 @@ function TasksScreen({
       refreshing={false}
       contentContainerStyle={styles.taskList}
       ListHeaderComponent={(
-        <View style={styles.pageHeader}>
-          <View style={styles.pageHeaderCopy}>
-            <Text style={styles.pageTitle}>下载任务</Text>
-            <Text style={styles.pageSubtitle}>本地队列实时更新，完成后文件出现在 Download/MediaSaver</Text>
+        <View>
+          <View style={styles.pageHeader}>
+            <View style={styles.pageHeaderCopy}>
+              <Text style={styles.pageTitle}>下载任务</Text>
+              <Text style={styles.pageSubtitle}>本地队列实时更新，完成后文件出现在 Download/MediaSaver</Text>
+            </View>
+            <View style={styles.taskCountContainer}>
+              <Text style={styles.taskCount}>{activeTasks.length}</Text>
+              <Text style={styles.taskCountLabel}>进行中</Text>
+            </View>
           </View>
-          <View style={styles.taskCountContainer}>
-            <Text style={styles.taskCount}>{activeTasks.length}</Text>
-            <Text style={styles.taskCountLabel}>进行中</Text>
-          </View>
+
+          {(failedTasks.length > 0 || completedTasks.length > 0) && (
+            <View style={styles.taskActionsRow}>
+              {failedTasks.length > 0 && (
+                <>
+                  <TaskBulkAction icon={ICONS.refresh} label={`重试失败 · ${failedTasks.length}`} onPress={onRetryAllFailed} />
+                  <TaskBulkAction icon={ICONS.error} label={`清理失败 · ${failedTasks.length}`} onPress={onDeleteFailed} />
+                </>
+              )}
+              {completedTasks.length > 0 && (
+                <TaskBulkAction icon={ICONS.checkCircle} label={`清理已下载 · ${completedTasks.length}`} onPress={onDeleteDownloaded} />
+              )}
+            </View>
+          )}
         </View>
       )}
       ListEmptyComponent={<EmptyTasks />}
       renderItem={({ item }) => <TaskCard task={item} onCancel={onCancel} onRetry={onRetry} />}
       ItemSeparatorComponent={() => <View style={styles.taskSeparator} />}
     />
+  );
+}
+
+function TaskBulkAction({
+  icon,
+  label,
+  onPress,
+}: {
+  icon: number;
+  label: string;
+  onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [styles.taskBulkAction, pressed && styles.pressedState]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <NativeIcon source={icon} tint={theme.primary} />
+      <Text style={styles.taskBulkActionText}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -442,7 +613,7 @@ function TaskCard({
 }) {
   const isActive = ['queued', 'resolving', 'downloading', 'merging', 'publishing'].includes(task.status);
   const isFailed = task.status === 'failed';
-  const isCompleted = task.status === 'completed';
+  const isCompleted = ['completed', 'partial'].includes(task.status);
   const statusText = getTaskStatusText(task.status);
 
   return (
@@ -508,12 +679,24 @@ function TaskCard({
 
 function SettingsScreen({
   includeThumbnail,
+  deleteFilesByDefault,
+  deleteTasksByDefault,
+  useSystemVpn,
+  proxyEnabled,
+  proxyUrl,
   nativeReady,
-  onChangeThumbnail,
+  onChangeSettings,
+  onShowHelp,
 }: {
   includeThumbnail: boolean;
+  deleteFilesByDefault: boolean;
+  deleteTasksByDefault: boolean;
+  useSystemVpn: boolean;
+  proxyEnabled: boolean;
+  proxyUrl: string;
   nativeReady: boolean;
-  onChangeThumbnail: (value: boolean) => void;
+  onChangeSettings: (patch: Partial<MediaSaverSettings>) => void;
+  onShowHelp: () => void;
 }) {
   return (
     <ScrollView contentContainerStyle={styles.settingsContent}>
@@ -533,7 +716,7 @@ function SettingsScreen({
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
                 value={includeThumbnail}
-                onCheckedChange={onChangeThumbnail}
+                onCheckedChange={(value) => onChangeSettings({ includeThumbnail: value })}
                 colors={{
                   checkedThumbColor: theme.onPrimary,
                   checkedTrackColor: theme.primary,
@@ -550,6 +733,88 @@ function SettingsScreen({
         <SettingRow title="保存位置" description="Android 公共下载目录" trailing={<Text style={styles.settingValueSmall}>Download/MediaSaver</Text>} />
       </View>
 
+      <Text style={styles.groupLabel}>任务清理</Text>
+      <View style={styles.settingsCard}>
+        <SettingRow
+          title="清理时默认删除文件"
+          description="确认清理已下载任务时，默认勾选公共下载文件"
+          trailing={(
+            <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
+              <ComposeSwitch
+                value={deleteFilesByDefault}
+                onCheckedChange={(value) => onChangeSettings({ deleteFilesByDefault: value })}
+                colors={{
+                  checkedThumbColor: theme.onPrimary,
+                  checkedTrackColor: theme.primary,
+                  checkedBorderColor: theme.primary,
+                  uncheckedThumbColor: theme.outline,
+                  uncheckedTrackColor: theme.surfaceContainerHighest,
+                  uncheckedBorderColor: theme.outline,
+                }}
+              />
+            </ComposeHost>
+          )}
+        />
+        <SettingDivider />
+        <SettingRow
+          title="清理时默认删除任务记录"
+          description="确认清理已下载任务时，默认勾选任务记录"
+          trailing={(
+            <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
+              <ComposeSwitch
+                value={deleteTasksByDefault}
+                onCheckedChange={(value) => onChangeSettings({ deleteTasksByDefault: value })}
+                colors={{
+                  checkedThumbColor: theme.onPrimary,
+                  checkedTrackColor: theme.primary,
+                  checkedBorderColor: theme.primary,
+                  uncheckedThumbColor: theme.outline,
+                  uncheckedTrackColor: theme.surfaceContainerHighest,
+                  uncheckedBorderColor: theme.outline,
+                }}
+              />
+            </ComposeHost>
+          )}
+        />
+      </View>
+
+      <Text style={styles.groupLabel}>网络访问</Text>
+      <View style={styles.settingsCard}>
+        <SettingRow
+          title="下载服务使用系统 VPN"
+          description={useSystemVpn ? '跟随本机 VPN 路由访问解析和下载服务' : '尝试绑定非 VPN 网络直连，可能受系统网络策略影响'}
+          trailing={(
+            <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
+              <ComposeSwitch
+                value={useSystemVpn}
+                onCheckedChange={(value) => onChangeSettings({ useSystemVpn: value })}
+                colors={settingsSwitchColors}
+              />
+            </ComposeHost>
+          )}
+        />
+        <SettingDivider />
+        <SettingRow
+          title="手动代理"
+          description="仅作用于下载服务，支持 HTTP 和 SOCKS5 代理"
+          trailing={(
+            <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
+              <ComposeSwitch
+                value={proxyEnabled}
+                onCheckedChange={(value) => onChangeSettings({ proxyEnabled: value })}
+                colors={settingsSwitchColors}
+              />
+            </ComposeHost>
+          )}
+        />
+        {proxyEnabled && (
+          <>
+            <SettingDivider />
+            <ProxyUrlField value={proxyUrl} onChange={(value) => onChangeSettings({ proxyUrl: value })} />
+          </>
+        )}
+      </View>
+
       <Text style={styles.groupLabel}>运行状态</Text>
       <View style={styles.settingsCard}>
         <View style={styles.environmentRow}>
@@ -563,6 +828,7 @@ function SettingsScreen({
         </View>
       </View>
 
+      <Text style={styles.groupLabel}>关于</Text>
       <View style={styles.aboutCard}>
         <View style={styles.aboutHeader}>
           <View style={styles.aboutIconContainer}>
@@ -573,9 +839,78 @@ function SettingsScreen({
             <Text style={styles.aboutSubtitle}>Android 10+ · 本地解析 · 公开内容</Text>
           </View>
         </View>
-        <Text style={styles.aboutText}>首次原生下载会检查 Stable yt-dlp；离线时继续使用内置版本。</Text>
+        <Text style={styles.aboutText}>支持抖音、哔哩哔哩、X 和 YouTube 的公开视频与图片。</Text>
+        <Text style={styles.aboutText}>分享文案中的文字、标签和链接混在一起也没关系，应用会自动提取支持的平台地址。</Text>
+        <Text style={styles.aboutText}>首次原生下载会检查 Stable yt-dlp；离线时继续使用内置版本。文件保存在 Download/MediaSaver。</Text>
+        <SecondaryButton label="查看使用帮助" icon={ICONS.info} onPress={onShowHelp} />
       </View>
     </ScrollView>
+  );
+}
+
+const settingsSwitchColors = {
+  checkedThumbColor: theme.onPrimary,
+  checkedTrackColor: theme.primary,
+  checkedBorderColor: theme.primary,
+  uncheckedThumbColor: theme.outline,
+  uncheckedTrackColor: theme.surfaceContainerHighest,
+  uncheckedBorderColor: theme.outline,
+};
+
+function ProxyUrlField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const nativeInputState = useNativeState(value);
+
+  useEffect(() => {
+    if (nativeInputState.value !== value) {
+      nativeInputState.value = value;
+    }
+  }, [value, nativeInputState]);
+
+  return (
+    <View style={styles.proxyFieldSection}>
+      <ComposeHost {...nativeHostProps} style={styles.proxyFieldHost}>
+        <OutlinedTextField
+          value={nativeInputState}
+          onValueChange={onChange}
+          singleLine
+          maxLines={1}
+          keyboardOptions={{
+            capitalization: 'none',
+            autoCorrectEnabled: false,
+            keyboardType: 'uri',
+            imeAction: 'done',
+          }}
+          textStyle={{ fontSize: 15, lineHeight: 20, color: theme.onSurface }}
+          colors={{
+            focusedTextColor: theme.onSurface,
+            unfocusedTextColor: theme.onSurface,
+            focusedContainerColor: theme.surfaceContainerLowest,
+            unfocusedContainerColor: theme.surfaceContainerLowest,
+            focusedIndicatorColor: theme.primary,
+            unfocusedIndicatorColor: theme.outline,
+            focusedLabelColor: theme.primary,
+            unfocusedLabelColor: theme.onSurfaceVariant,
+            focusedPlaceholderColor: theme.onSurfaceVariant,
+            unfocusedPlaceholderColor: theme.onSurfaceVariant,
+          }}
+        >
+          <OutlinedTextField.Label>
+            <ComposeText color={theme.onSurfaceVariant} style={{ typography: 'bodySmall' }}>
+              代理地址
+            </ComposeText>
+          </OutlinedTextField.Label>
+          <OutlinedTextField.Placeholder>
+            <ComposeText color={theme.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
+              http://127.0.0.1:7890
+            </ComposeText>
+          </OutlinedTextField.Placeholder>
+        </OutlinedTextField>
+      </ComposeHost>
+      <Text style={styles.proxyHelper}>
+        支持 http://、socks5://，也可填写 user:password@host:port。保存后，新任务和解析请求会使用此代理。
+      </Text>
+      {!value.trim() && <Text style={styles.proxyValidation}>已开启代理，请填写代理地址</Text>}
+    </View>
   );
 }
 
@@ -675,14 +1010,16 @@ function PrimaryButton({
   icon,
   onPress,
   disabled = false,
+  compact = false,
 }: {
   label: string;
   icon: number;
   onPress: () => void;
   disabled?: boolean;
+  compact?: boolean;
 }) {
   return (
-    <ComposeHost {...nativeHostProps} style={styles.primaryButtonHost}>
+    <ComposeHost {...nativeHostProps} style={[styles.primaryButtonHost, compact && styles.compactButtonHost]}>
       <ComposeButton
         onClick={onPress}
         enabled={!disabled}
@@ -718,6 +1055,196 @@ function SecondaryButton({ label, icon, onPress }: { label: string; icon: number
         <ComposeText color={theme.primary} style={{ typography: 'labelLarge' }}>{label}</ComposeText>
       </OutlinedButton>
     </ComposeHost>
+  );
+}
+
+function ClipboardButton({ onPress }: { onPress: () => void }) {
+  return (
+    <ComposeHost {...nativeHostProps} style={styles.clipboardButtonHost}>
+      <OutlinedButton
+        onClick={onPress}
+        colors={{
+          containerColor: theme.surfaceContainerLowest,
+          contentColor: theme.primary,
+        }}
+      >
+        <ComposeIcon source={ICONS.link} size={16} tint={theme.primary} />
+        <ComposeText color={theme.primary} style={{ typography: 'labelMedium' }}>读取剪贴板</ComposeText>
+      </OutlinedButton>
+    </ComposeHost>
+  );
+}
+
+function HelpDialog({ visible, onClose }: { visible: boolean; onClose: () => void }) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.modalBackdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭帮助" />
+        <View style={styles.dialogCard}>
+          <View style={styles.dialogHeader}>
+            <View style={styles.dialogHeadingCopy}>
+              <Text style={styles.dialogTitle}>如何使用</Text>
+              <Text style={styles.dialogSubtitle}>从分享文案快速保存公开内容</Text>
+            </View>
+            <Pressable onPress={onClose} style={styles.dialogCloseButton} accessibilityRole="button" accessibilityLabel="关闭">
+              <Text style={styles.dialogCloseText}>×</Text>
+            </Pressable>
+          </View>
+
+          <HelpStep number="1" title="复制内容" description="在抖音、哔哩哔哩、X 或 YouTube 中复制分享链接或完整分享文案。" />
+          <HelpStep number="2" title="读取剪贴板" description="回到首页点击“读取剪贴板”，应用会自动提取支持平台的链接。" />
+          <HelpStep number="3" title="开始下载" description="确认识别结果后点击“开始下载”，文件会保存到 Download/MediaSaver。" />
+
+          <SecondaryButton label="知道了" icon={ICONS.checkCircle} onPress={onClose} />
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function HelpStep({ number, title, description }: { number: string; title: string; description: string }) {
+  return (
+    <View style={styles.helpStep}>
+      <View style={styles.helpStepNumber}>
+        <Text style={styles.helpStepNumberText}>{number}</Text>
+      </View>
+      <View style={styles.helpStepCopy}>
+        <Text style={styles.helpStepTitle}>{title}</Text>
+        <Text style={styles.helpStepDescription}>{description}</Text>
+      </View>
+    </View>
+  );
+}
+
+function CleanupDialog({
+  request,
+  deleteFilesByDefault,
+  deleteTasksByDefault,
+  isCleaning,
+  onClose,
+  onConfirm,
+}: {
+  request: CleanupRequest | null;
+  deleteFilesByDefault: boolean;
+  deleteTasksByDefault: boolean;
+  isCleaning: boolean;
+  onClose: () => void;
+  onConfirm: (deleteFiles: boolean, deleteRecords: boolean) => void;
+}) {
+  const [deleteFiles, setDeleteFiles] = useState(false);
+  const [deleteRecords, setDeleteRecords] = useState(false);
+  const [validationMessage, setValidationMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!request) return;
+    setDeleteFiles(request.kind === 'downloaded' && deleteFilesByDefault);
+    setDeleteRecords(request.kind === 'failed' || deleteTasksByDefault);
+    setValidationMessage(null);
+  }, [deleteFilesByDefault, deleteTasksByDefault, request]);
+
+  if (!request) return null;
+
+  const isFailed = request.kind === 'failed';
+  const count = request.taskIds.length;
+  const confirm = () => {
+    if (!isFailed && !deleteFiles && !deleteRecords) {
+      setValidationMessage('请至少选择删除文件或任务记录');
+      return;
+    }
+    onConfirm(deleteFiles, deleteRecords);
+  };
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.modalBackdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭清理对话框" />
+        <View style={styles.dialogCard}>
+          <View style={styles.dialogHeader}>
+            <View style={styles.dialogHeadingCopy}>
+              <Text style={styles.dialogTitle}>{isFailed ? '清理失败任务' : '清理已下载任务'}</Text>
+              <Text style={styles.dialogSubtitle}>共 {count} 个任务</Text>
+            </View>
+            <Pressable onPress={onClose} style={styles.dialogCloseButton} accessibilityRole="button" accessibilityLabel="关闭">
+              <Text style={styles.dialogCloseText}>×</Text>
+            </Pressable>
+          </View>
+
+          {isFailed ? (
+            <View style={styles.dialogNotice}>
+              <NativeIcon source={ICONS.error} tint={theme.error} />
+              <Text style={styles.dialogNoticeText}>只删除失败任务记录，不会影响其他下载文件。</Text>
+            </View>
+          ) : (
+            <>
+              <Text style={styles.dialogBody}>请选择这次清理要处理的内容。默认选项可以在设置中修改。</Text>
+              <DialogSwitchRow
+                title="删除下载文件"
+                description="同时删除 Download/MediaSaver 中的文件"
+                value={deleteFiles}
+                onChange={setDeleteFiles}
+              />
+              <DialogSwitchRow
+                title="删除任务记录"
+                description="从任务列表中移除这些记录"
+                value={deleteRecords}
+                onChange={setDeleteRecords}
+              />
+              {validationMessage && <Text style={styles.dialogValidationText}>{validationMessage}</Text>}
+            </>
+          )}
+
+          <View style={styles.dialogActions}>
+            <Pressable onPress={onClose} style={styles.dialogCancelButton} disabled={isCleaning} accessibilityRole="button">
+              <Text style={styles.dialogCancelText}>取消</Text>
+            </Pressable>
+            <View style={styles.dialogConfirmHost}>
+              <PrimaryButton
+                label={isCleaning ? '正在清理…' : '确认清理'}
+                icon={ICONS.error}
+                onPress={confirm}
+                disabled={isCleaning}
+                compact
+              />
+            </View>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function DialogSwitchRow({
+  title,
+  description,
+  value,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  value: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <View style={styles.dialogSwitchRow}>
+      <View style={styles.settingCopy}>
+        <Text style={styles.settingTitle}>{title}</Text>
+        <Text style={styles.settingDescription}>{description}</Text>
+      </View>
+      <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
+        <ComposeSwitch
+          value={value}
+          onCheckedChange={onChange}
+          colors={{
+            checkedThumbColor: theme.onPrimary,
+            checkedTrackColor: theme.primary,
+            checkedBorderColor: theme.primary,
+            uncheckedThumbColor: theme.outline,
+            uncheckedTrackColor: theme.surfaceContainerHighest,
+            uncheckedBorderColor: theme.outline,
+          }}
+        />
+      </ComposeHost>
+    </View>
   );
 }
 
@@ -829,7 +1356,6 @@ const styles = StyleSheet.create({
   heroEyebrow: { color: theme.onPrimaryContainer, fontSize: 13, lineHeight: 18, fontWeight: '600' },
   heroTitle: { color: theme.onPrimaryContainer, fontSize: 28, lineHeight: 34, fontWeight: '700', marginTop: 2 },
   heroDescription: { color: theme.onPrimaryContainer, fontSize: 14, lineHeight: 20, marginTop: spacing.lg },
-  platformRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm, marginTop: spacing.lg },
   platformChip: {
     minHeight: 32,
     paddingHorizontal: spacing.md,
@@ -859,6 +1385,8 @@ const styles = StyleSheet.create({
     borderColor: theme.outlineVariant,
     backgroundColor: theme.surfaceContainerLowest,
   },
+  inputCardHeader: { minHeight: 40, marginBottom: spacing.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  inputCardTitle: { color: theme.onSurface, fontSize: 14, lineHeight: 20, fontWeight: '600' },
   nativeTextFieldHost: { width: '100%', height: 154 },
   inputMetaRow: { minHeight: 44, marginTop: spacing.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   detectedMeta: { flexDirection: 'row', alignItems: 'center' },
@@ -867,7 +1395,9 @@ const styles = StyleSheet.create({
   detectedText: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16 },
   inputHint: { color: theme.outline, fontSize: 12, lineHeight: 16 },
   primaryButtonHost: { width: '100%', height: 48, marginTop: spacing.sm },
+  compactButtonHost: { height: 44, marginTop: 0 },
   secondaryButtonHost: { width: '100%', height: 48, marginTop: spacing.lg },
+  clipboardButtonHost: { width: 128, height: 40 },
   resultSection: { marginTop: spacing.xl },
   resultHeading: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md },
   resultCount: { minWidth: 24, height: 24, borderRadius: 12, marginLeft: spacing.sm, paddingHorizontal: 6, textAlign: 'center', textAlignVertical: 'center', color: theme.onPrimaryContainer, backgroundColor: theme.primaryContainer, fontSize: 12, fontWeight: '700' },
@@ -881,11 +1411,6 @@ const styles = StyleSheet.create({
   linkUrl: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: 2 },
   noticeCard: { minHeight: 56, marginTop: spacing.md, padding: spacing.md, borderRadius: shapes.medium, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.warningContainer },
   noticeText: { flex: 1, color: theme.onWarningContainer, fontSize: 13, lineHeight: 18, marginLeft: spacing.sm },
-  tipCard: { marginTop: spacing.lg, padding: spacing.lg, borderRadius: shapes.large, flexDirection: 'row', backgroundColor: theme.surfaceContainer },
-  tipIconContainer: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primaryContainer, marginRight: spacing.md },
-  tipCopy: { flex: 1 },
-  tipTitle: { color: theme.onSurface, fontSize: 14, lineHeight: 20, fontWeight: '600' },
-  tipText: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 18, marginTop: 2 },
   navigationWrapper: { height: 80, position: 'relative', backgroundColor: theme.surfaceContainer },
   navigationHost: { flex: 1, width: '100%' },
   navigationBadge: { position: 'absolute', top: 8, left: '50%', marginLeft: 18, minWidth: 18, height: 18, paddingHorizontal: 4, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.error },
@@ -899,6 +1424,10 @@ const styles = StyleSheet.create({
   taskCountContainer: { minWidth: 58, minHeight: 58, padding: spacing.sm, borderRadius: shapes.large, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primaryContainer },
   taskCount: { color: theme.onPrimaryContainer, fontSize: 22, lineHeight: 26, fontWeight: '700' },
   taskCountLabel: { color: theme.onPrimaryContainer, fontSize: 10, lineHeight: 14, marginTop: 1 },
+  taskActionsRow: { marginBottom: spacing.lg, flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  taskBulkAction: { minHeight: 40, paddingHorizontal: spacing.md, borderWidth: 1, borderColor: theme.outlineVariant, borderRadius: shapes.full, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.surfaceContainerLowest },
+  taskBulkActionText: { color: theme.primary, fontSize: 12, lineHeight: 16, fontWeight: '700', marginLeft: spacing.xs },
+  pressedState: { opacity: 0.72 },
   taskCard: { padding: spacing.lg, borderRadius: shapes.large, borderWidth: 1, borderColor: theme.outlineVariant, backgroundColor: theme.surfaceContainerLowest },
   taskCardFailed: { borderColor: theme.errorContainer },
   taskCardCompleted: { borderColor: theme.successContainer },
@@ -933,6 +1462,10 @@ const styles = StyleSheet.create({
   settingValueSmall: { maxWidth: 128, color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 16, fontWeight: '600', textAlign: 'right' },
   settingDivider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.outlineVariant },
   switchHost: { width: 52, height: 32 },
+  proxyFieldSection: { paddingVertical: spacing.lg },
+  proxyFieldHost: { width: '100%', height: 64 },
+  proxyHelper: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 17, marginTop: spacing.sm },
+  proxyValidation: { color: theme.error, fontSize: 12, lineHeight: 17, marginTop: spacing.xs },
   environmentRow: { minHeight: 88, flexDirection: 'row', alignItems: 'center' },
   environmentIcon: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', marginRight: spacing.md },
   environmentIconOnline: { backgroundColor: theme.successContainer },
@@ -944,4 +1477,27 @@ const styles = StyleSheet.create({
   aboutTitle: { color: theme.onPrimaryContainer, fontSize: 17, lineHeight: 23, fontWeight: '700' },
   aboutSubtitle: { color: theme.onPrimaryContainer, fontSize: 12, lineHeight: 17, marginTop: 1 },
   aboutText: { color: theme.onPrimaryContainer, fontSize: 12, lineHeight: 18, marginTop: spacing.lg },
+  modalBackdrop: { flex: 1, padding: spacing.lg, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(25, 28, 32, 0.48)' },
+  dialogCard: { width: '100%', maxWidth: 440, padding: spacing.xl, borderRadius: shapes.extraLarge, backgroundColor: theme.surfaceContainerLowest },
+  dialogHeader: { flexDirection: 'row', alignItems: 'flex-start' },
+  dialogHeadingCopy: { flex: 1, paddingRight: spacing.md },
+  dialogTitle: { color: theme.onSurface, fontSize: 22, lineHeight: 28, fontWeight: '700' },
+  dialogSubtitle: { color: theme.onSurfaceVariant, fontSize: 13, lineHeight: 18, marginTop: spacing.xs },
+  dialogCloseButton: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.surfaceContainer },
+  dialogCloseText: { color: theme.onSurfaceVariant, fontSize: 28, lineHeight: 30, fontWeight: '300' },
+  helpStep: { marginTop: spacing.lg, flexDirection: 'row', alignItems: 'flex-start' },
+  helpStepNumber: { width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primaryContainer },
+  helpStepNumberText: { color: theme.onPrimaryContainer, fontSize: 13, lineHeight: 18, fontWeight: '700' },
+  helpStepCopy: { flex: 1, paddingLeft: spacing.md },
+  helpStepTitle: { color: theme.onSurface, fontSize: 14, lineHeight: 20, fontWeight: '700' },
+  helpStepDescription: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 18, marginTop: 2 },
+  dialogBody: { color: theme.onSurfaceVariant, fontSize: 13, lineHeight: 19, marginTop: spacing.xl },
+  dialogNotice: { marginTop: spacing.xl, padding: spacing.md, borderRadius: shapes.medium, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.errorContainer },
+  dialogNoticeText: { flex: 1, color: theme.onErrorContainer, fontSize: 13, lineHeight: 18, marginLeft: spacing.sm },
+  dialogSwitchRow: { minHeight: 72, marginTop: spacing.md, paddingVertical: spacing.sm, flexDirection: 'row', alignItems: 'center', borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.outlineVariant },
+  dialogValidationText: { color: theme.error, fontSize: 12, lineHeight: 18, marginTop: spacing.sm },
+  dialogActions: { marginTop: spacing.xl, flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' },
+  dialogCancelButton: { minHeight: 44, paddingHorizontal: spacing.lg, alignItems: 'center', justifyContent: 'center' },
+  dialogCancelText: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700' },
+  dialogConfirmHost: { width: 132, height: 44, marginLeft: spacing.sm },
 });

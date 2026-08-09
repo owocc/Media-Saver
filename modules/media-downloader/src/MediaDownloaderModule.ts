@@ -6,6 +6,9 @@ declare class MediaDownloaderModule extends NativeModule<MediaDownloaderModuleEv
   enqueueDownload(request: MediaDownloaderRequest): Promise<unknown>;
   cancelDownload(taskId: string): Promise<void>;
   retryDownload(taskId: string): Promise<void>;
+  cleanupTasks(taskIds: string[], deleteFiles: boolean, deleteRecords: boolean): Promise<number>;
+  getSettings(): Promise<unknown>;
+  setSettings(settings: Record<string, unknown>): Promise<void>;
   listTasks(): Promise<unknown[]>;
 }
 

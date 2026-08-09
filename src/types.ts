@@ -38,10 +38,20 @@ export interface DownloadTask {
   mediaCompleted: number;
   mediaTotal?: number;
   outputUri?: string;
+  outputUris?: string[];
   errorCode?: string;
   errorMessage?: string;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface MediaSaverSettings {
+  includeThumbnail: boolean;
+  deleteFilesByDefault: boolean;
+  deleteTasksByDefault: boolean;
+  useSystemVpn: boolean;
+  proxyEnabled: boolean;
+  proxyUrl: string;
 }
 
 export interface TaskChangedEvent {

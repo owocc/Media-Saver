@@ -2,9 +2,12 @@ package expo.modules.mediadownloader
 
 import android.content.Context
 import android.content.ContentValues
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Base64
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -15,6 +18,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -23,6 +29,13 @@ import java.util.concurrent.Executors
 
 private const val TASKS_PREFERENCES = "mediasaver_downloads"
 private const val TASKS_KEY = "tasks"
+private const val SETTINGS_PREFERENCES = "mediasaver_settings"
+private const val INCLUDE_THUMBNAIL_KEY = "includeThumbnail"
+private const val DELETE_FILES_BY_DEFAULT_KEY = "deleteFilesByDefault"
+private const val DELETE_TASKS_BY_DEFAULT_KEY = "deleteTasksByDefault"
+private const val USE_SYSTEM_VPN_KEY = "useSystemVpn"
+private const val PROXY_ENABLED_KEY = "proxyEnabled"
+private const val PROXY_URL_KEY = "proxyUrl"
 private const val DOWNLOAD_FOLDER = "MediaSaver"
 private const val MAX_HTML_BYTES = 4L * 1024L * 1024L
 private const val MAX_IMAGE_COUNT = 50
@@ -67,6 +80,17 @@ private class BilibiliApiException(
   message: String,
 ) : IllegalStateException(message)
 
+private data class NetworkSettings(
+  val useSystemVpn: Boolean = true,
+  val proxyEnabled: Boolean = false,
+  val proxyUrl: String = "",
+)
+
+private data class ParsedProxy(
+  val proxy: Proxy,
+  val proxyAuthorization: String? = null,
+)
+
 private data class TaskRecord(
   val id: String,
   val url: String,
@@ -79,6 +103,7 @@ private data class TaskRecord(
   var mediaCompleted: Int = 0,
   var mediaTotal: Int = 0,
   var outputUri: String? = null,
+  var outputUris: List<String> = emptyList(),
   var errorCode: String? = null,
   var errorMessage: String? = null,
   var createdAt: Long = System.currentTimeMillis(),
@@ -94,6 +119,7 @@ private data class TaskRecord(
     "mediaCompleted" to mediaCompleted,
     "mediaTotal" to mediaTotal,
     "outputUri" to outputUri,
+    "outputUris" to outputUris,
     "errorCode" to errorCode,
     "errorMessage" to errorMessage,
     "createdAt" to createdAt,
@@ -112,6 +138,7 @@ private data class TaskRecord(
     put("mediaCompleted", mediaCompleted)
     put("mediaTotal", mediaTotal)
     put("outputUri", outputUri)
+    put("outputUris", JSONArray(outputUris))
     put("errorCode", errorCode)
     put("errorMessage", errorMessage)
     put("createdAt", createdAt)
@@ -142,6 +169,7 @@ class MediaDownloaderModule : Module() {
 
     OnCreate {
       context = appContext.reactContext?.applicationContext
+      applyNetworkRoute(readNetworkSettings())
       loadTasks()
 
       synchronized(lock) {
@@ -180,6 +208,58 @@ class MediaDownloaderModule : Module() {
       }
     }
 
+    AsyncFunction("getSettings") {
+      val preferences = context?.getSharedPreferences(SETTINGS_PREFERENCES, Context.MODE_PRIVATE)
+      mapOf(
+        INCLUDE_THUMBNAIL_KEY to (preferences?.getBoolean(INCLUDE_THUMBNAIL_KEY, false) ?: false),
+        DELETE_FILES_BY_DEFAULT_KEY to (preferences?.getBoolean(DELETE_FILES_BY_DEFAULT_KEY, false) ?: false),
+        DELETE_TASKS_BY_DEFAULT_KEY to (preferences?.getBoolean(DELETE_TASKS_BY_DEFAULT_KEY, false) ?: false),
+        USE_SYSTEM_VPN_KEY to (preferences?.getBoolean(USE_SYSTEM_VPN_KEY, true) ?: true),
+        PROXY_ENABLED_KEY to (preferences?.getBoolean(PROXY_ENABLED_KEY, false) ?: false),
+        PROXY_URL_KEY to (preferences?.getString(PROXY_URL_KEY, "") ?: ""),
+      )
+    }
+
+    AsyncFunction("setSettings") { settings: Map<String, Any?> ->
+      val preferences = context?.getSharedPreferences(SETTINGS_PREFERENCES, Context.MODE_PRIVATE)
+        ?: return@AsyncFunction
+      val editor = preferences.edit()
+      (settings[INCLUDE_THUMBNAIL_KEY] as? Boolean)?.let { editor.putBoolean(INCLUDE_THUMBNAIL_KEY, it) }
+      (settings[DELETE_FILES_BY_DEFAULT_KEY] as? Boolean)?.let { editor.putBoolean(DELETE_FILES_BY_DEFAULT_KEY, it) }
+      (settings[DELETE_TASKS_BY_DEFAULT_KEY] as? Boolean)?.let { editor.putBoolean(DELETE_TASKS_BY_DEFAULT_KEY, it) }
+      (settings[USE_SYSTEM_VPN_KEY] as? Boolean)?.let { editor.putBoolean(USE_SYSTEM_VPN_KEY, it) }
+      (settings[PROXY_ENABLED_KEY] as? Boolean)?.let { editor.putBoolean(PROXY_ENABLED_KEY, it) }
+      (settings[PROXY_URL_KEY] as? String)?.let { editor.putString(PROXY_URL_KEY, it.trim()) }
+      editor.apply()
+      applyNetworkRoute(readNetworkSettings())
+    }
+
+    AsyncFunction("cleanupTasks") { taskIds: List<String>, deleteFiles: Boolean, deleteRecords: Boolean ->
+      val candidates = synchronized(lock) {
+        taskIds.mapNotNull { tasks[it] }
+          .filter { it.status in setOf("failed", "completed", "partial", "canceled") }
+          .toList()
+      }
+
+      if (deleteFiles) {
+        val resolver = context?.contentResolver
+        candidates
+          .flatMap { task -> (task.outputUris + listOfNotNull(task.outputUri)).distinct() }
+          .forEach { outputUri ->
+            runCatching { resolver?.delete(Uri.parse(outputUri), null, null) }
+          }
+      }
+
+      if (deleteRecords) {
+        synchronized(lock) {
+          candidates.forEach { tasks.remove(it.id) }
+          persistTasksLocked()
+        }
+      }
+
+      candidates.size
+    }
+
     AsyncFunction("cancelDownload") { taskId: String ->
       YoutubeDL.getInstance().destroyProcessById(taskId)
       runningThreads[taskId]?.interrupt()
@@ -198,6 +278,7 @@ class MediaDownloaderModule : Module() {
           it.mediaCompleted = 0
           it.mediaTotal = 0
           it.outputUri = null
+          it.outputUris = emptyList()
           it.errorCode = null
           it.errorMessage = null
           it.updatedAt = System.currentTimeMillis()
@@ -218,6 +299,9 @@ class MediaDownloaderModule : Module() {
 
     try {
       val task = synchronized(lock) { tasks[taskId] } ?: return
+      val networkSettings = readNetworkSettings()
+      validateProxySettings(networkSettings)
+      applyNetworkRoute(networkSettings)
       updateTask(taskId) {
         it.status = "resolving"
         it.progress = 0.02
@@ -335,6 +419,7 @@ class MediaDownloaderModule : Module() {
     val infoRequest = YoutubeDLRequest(task.url).apply {
       addOption("--no-warnings")
       addYoutubeDlPlatformHeaders(this, task)
+      addNetworkOptions(this)
     }
     val info = YoutubeDL.getInstance().getInfo(infoRequest)
     updateTask(taskId) {
@@ -356,6 +441,7 @@ class MediaDownloaderModule : Module() {
       addOption("-f", format)
       addOption("-o", outputTemplate)
       addYoutubeDlPlatformHeaders(this, task)
+      addNetworkOptions(this)
       if (task.includeThumbnail) {
         addOption("--write-thumbnail")
       }
@@ -832,6 +918,13 @@ class MediaDownloaderModule : Module() {
     }
   }
 
+  private fun addNetworkOptions(request: YoutubeDLRequest) {
+    val settings = readNetworkSettings()
+    if (settings.proxyEnabled && settings.proxyUrl.isNotBlank()) {
+      request.addOption("--proxy", normalizeProxyUrl(settings.proxyUrl))
+    }
+  }
+
   private fun isXNetworkFailure(error: Throwable): Boolean {
     return generateSequence(error) { it.cause }
       .mapNotNull { it.message }
@@ -1143,6 +1236,7 @@ class MediaDownloaderModule : Module() {
       it.mediaCompleted = published.size
       it.mediaTotal = maxOf(it.mediaTotal, published.size)
       it.outputUri = published.first().toString()
+      it.outputUris = published.map(Uri::toString)
     }
   }
 
@@ -1257,13 +1351,87 @@ class MediaDownloaderModule : Module() {
       .toList()
   }
 
+  private fun readNetworkSettings(): NetworkSettings {
+    val preferences = context?.getSharedPreferences(SETTINGS_PREFERENCES, Context.MODE_PRIVATE)
+    return NetworkSettings(
+      useSystemVpn = preferences?.getBoolean(USE_SYSTEM_VPN_KEY, true) ?: true,
+      proxyEnabled = preferences?.getBoolean(PROXY_ENABLED_KEY, false) ?: false,
+      proxyUrl = preferences?.getString(PROXY_URL_KEY, "") ?: "",
+    )
+  }
+
+  private fun applyNetworkRoute(settings: NetworkSettings) {
+    val connectivity = context?.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    if (settings.useSystemVpn) {
+      connectivity.bindProcessToNetwork(null)
+      return
+    }
+
+    val directNetwork = connectivity.allNetworks.firstOrNull { network ->
+      val capabilities = connectivity.getNetworkCapabilities(network)
+      capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+    }
+    connectivity.bindProcessToNetwork(directNetwork)
+  }
+
+  private fun normalizeProxyUrl(value: String): String {
+    val trimmed = value.trim()
+    return if (trimmed.contains("://")) trimmed else "http://$trimmed"
+  }
+
+  private fun parseConfiguredProxy(settings: NetworkSettings): ParsedProxy? {
+    if (!settings.proxyEnabled) return null
+    if (settings.proxyUrl.isBlank()) {
+      throw IllegalArgumentException("已开启代理，请先填写代理地址")
+    }
+
+    val normalized = normalizeProxyUrl(settings.proxyUrl)
+    val uri = runCatching { URI(normalized) }.getOrNull()
+      ?: throw IllegalArgumentException("代理地址格式无效")
+    val scheme = uri.scheme?.lowercase()
+      ?: throw IllegalArgumentException("代理地址缺少协议，例如 http://")
+    val host = uri.host?.takeIf { it.isNotBlank() }
+      ?: throw IllegalArgumentException("代理地址缺少主机名")
+    val proxyType = when (scheme) {
+      "http", "https" -> Proxy.Type.HTTP
+      "socks", "socks4", "socks5", "socks5h" -> Proxy.Type.SOCKS
+      else -> throw IllegalArgumentException("暂不支持 $scheme 代理，请使用 http:// 或 socks5://")
+    }
+    val port = if (uri.port > 0) {
+      uri.port
+    } else {
+      when (proxyType) {
+        Proxy.Type.HTTP -> 8080
+        Proxy.Type.SOCKS -> 1080
+        else -> 8080
+      }
+    }
+    if (port !in 1..65535) throw IllegalArgumentException("代理端口无效")
+
+    val authorization = uri.rawUserInfo?.let { userInfo ->
+      Base64.encodeToString(userInfo.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    }
+    return ParsedProxy(Proxy(proxyType, InetSocketAddress(host, port)), authorization)
+  }
+
+  private fun validateProxySettings(settings: NetworkSettings) {
+    parseConfiguredProxy(settings)
+  }
+
   private fun openConnection(
     url: String,
     followRedirects: Boolean = true,
     userAgent: String = DEFAULT_USER_AGENT,
     accept: String = DEFAULT_ACCEPT,
   ): HttpURLConnection {
-    val connection = URL(url).openConnection() as? HttpURLConnection
+    val parsedProxy = parseConfiguredProxy(readNetworkSettings())
+    val connection = if (parsedProxy == null) {
+      URL(url).openConnection()
+    } else {
+      URL(url).openConnection(parsedProxy.proxy)
+    } as? HttpURLConnection
       ?: throw IllegalStateException("不支持的网络链接")
     connection.instanceFollowRedirects = followRedirects
     connection.useCaches = false
@@ -1271,6 +1439,9 @@ class MediaDownloaderModule : Module() {
     connection.readTimeout = 30_000
     connection.setRequestProperty("User-Agent", userAgent)
     connection.setRequestProperty("Accept", accept)
+    parsedProxy?.proxyAuthorization?.let { authorization ->
+      connection.setRequestProperty("Proxy-Authorization", "Basic $authorization")
+    }
     return connection
   }
 
@@ -1466,6 +1637,10 @@ class MediaDownloaderModule : Module() {
             mediaCompleted = item.optInt("mediaCompleted", 0),
             mediaTotal = item.optInt("mediaTotal", 0),
             outputUri = item.optString("outputUri").takeIf { it.isNotBlank() },
+            outputUris = item.optJSONArray("outputUris")?.let { outputArray ->
+              List(outputArray.length()) { index -> outputArray.optString(index) }
+                .filter { it.isNotBlank() }
+            } ?: item.optString("outputUri").takeIf { it.isNotBlank() }?.let(::listOf).orEmpty(),
             errorCode = item.optString("errorCode").takeIf { it.isNotBlank() },
             errorMessage = item.optString("errorMessage").takeIf { it.isNotBlank() },
             createdAt = item.optLong("createdAt", System.currentTimeMillis()),
