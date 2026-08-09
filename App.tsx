@@ -22,6 +22,8 @@ import {
   FlatList,
   Image,
   KeyboardAvoidingView,
+  Alert,
+  Linking,
   Modal,
   StatusBar as RNStatusBar,
   Platform,
@@ -89,9 +91,19 @@ let styles = createStyles(theme);
 let settingsSwitchColors = getSettingsSwitchColors(theme);
 
 type CleanupRequest = {
-  kind: 'failed' | 'downloaded';
+  kind: 'failed' | 'downloaded' | 'single';
   taskIds: string[];
 };
+
+type SettingDetail = {
+  title: string;
+  description: string;
+  value?: string;
+};
+
+type DetailRequest =
+  | { kind: 'task'; task: DownloadTask }
+  | { kind: 'setting'; detail: SettingDetail };
 
 export default function App() {
   const systemColorScheme = useColorScheme();
@@ -123,6 +135,8 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [helpVisible, setHelpVisible] = useState(false);
   const [cleanupRequest, setCleanupRequest] = useState<CleanupRequest | null>(null);
+  const [detailRequest, setDetailRequest] = useState<DetailRequest | null>(null);
+  const [taskMenuTask, setTaskMenuTask] = useState<DownloadTask | null>(null);
   const processedShareRef = useRef<string | null>(null);
   const blurTargetRef = useRef<View | null>(null);
   const nativeReady = isNativeDownloaderAvailable();
@@ -251,6 +265,21 @@ export default function App() {
     }
   };
 
+  const handleDeleteTask = async (task: DownloadTask) => {
+    setTaskMenuTask(null);
+
+    if (ACTIVE_TASK_STATUSES.includes(task.status)) {
+      try {
+        await cancelDownload(task.id);
+      } catch {
+        setNotice('取消任务失败，暂时无法删除');
+        return;
+      }
+    }
+
+    setCleanupRequest({ kind: task.status === 'failed' ? 'failed' : 'single', taskIds: [task.id] });
+  };
+
   const handleRetryAllFailed = async () => {
     if (failedTasks.length === 0) return;
 
@@ -318,6 +347,14 @@ export default function App() {
     }
   };
 
+  const handleOpenOriginalUrl = async (url: string) => {
+    try {
+      await Linking.openURL(url);
+    } catch {
+      Alert.alert('无法打开链接', '请检查设备上的浏览器或链接是否有效。');
+    }
+  };
+
   return (
     <View style={styles.safeArea}>
       <StatusBar style={theme.isDark ? 'light' : 'dark'} />
@@ -343,6 +380,9 @@ export default function App() {
               onRetryAllFailed={handleRetryAllFailed}
               onDeleteFailed={() => setCleanupRequest({ kind: 'failed', taskIds: failedTasks.map((task) => task.id) })}
               onDeleteDownloaded={() => setCleanupRequest({ kind: 'downloaded', taskIds: completedTasks.map((task) => task.id) })}
+              onShowDetails={(task) => setDetailRequest({ kind: 'task', task })}
+              onShowMenu={setTaskMenuTask}
+              onOpenUrl={handleOpenOriginalUrl}
               onRefresh={refreshTasks}
             />
           )}
@@ -356,6 +396,7 @@ export default function App() {
               proxyUrl={proxyUrl}
               nativeReady={nativeReady}
               onChangeSettings={handleSettingsChange}
+              onShowDetails={(detail) => setDetailRequest({ kind: 'setting', detail })}
               onShowHelp={() => setHelpVisible(true)}
             />
           )}
@@ -370,6 +411,19 @@ export default function App() {
       </View>
 
       <HelpDialog visible={helpVisible} onClose={() => setHelpVisible(false)} />
+      <DetailsDialog request={detailRequest} onClose={() => setDetailRequest(null)} onOpenUrl={handleOpenOriginalUrl} />
+      <TaskActionSheet
+        task={taskMenuTask}
+        onClose={() => setTaskMenuTask(null)}
+        onShowDetails={(task) => {
+          setTaskMenuTask(null);
+          setDetailRequest({ kind: 'task', task });
+        }}
+        onOpenUrl={handleOpenOriginalUrl}
+        onCancel={handleCancel}
+        onRetry={handleRetry}
+        onDelete={handleDeleteTask}
+      />
       <CleanupDialog
         request={cleanupRequest}
         deleteFilesByDefault={deleteFilesByDefault}
@@ -482,6 +536,9 @@ function TasksScreen({
   onRetryAllFailed,
   onDeleteFailed,
   onDeleteDownloaded,
+  onShowDetails,
+  onShowMenu,
+  onOpenUrl,
   onRefresh,
 }: {
   activeTasks: DownloadTask[];
@@ -492,6 +549,9 @@ function TasksScreen({
   onRetryAllFailed: () => void;
   onDeleteFailed: () => void;
   onDeleteDownloaded: () => void;
+  onShowDetails: (task: DownloadTask) => void;
+  onShowMenu: (task: DownloadTask) => void;
+  onOpenUrl: (url: string) => void;
   onRefresh: () => void;
 }) {
   const taskData = [...activeTasks, ...failedTasks, ...completedTasks];
@@ -532,7 +592,16 @@ function TasksScreen({
         </View>
       )}
       ListEmptyComponent={<EmptyTasks />}
-      renderItem={({ item }) => <TaskCard task={item} onCancel={onCancel} onRetry={onRetry} />}
+      renderItem={({ item }) => (
+        <TaskCard
+          task={item}
+          onCancel={onCancel}
+          onRetry={onRetry}
+          onShowDetails={onShowDetails}
+          onShowMenu={onShowMenu}
+          onOpenUrl={onOpenUrl}
+        />
+      )}
       ItemSeparatorComponent={() => <View style={styles.taskSeparator} />}
     />
   );
@@ -564,10 +633,16 @@ function TaskCard({
   task,
   onCancel,
   onRetry,
+  onShowDetails,
+  onShowMenu,
+  onOpenUrl,
 }: {
   task: DownloadTask;
   onCancel: (task: DownloadTask) => void;
   onRetry: (task: DownloadTask) => void;
+  onShowDetails: (task: DownloadTask) => void;
+  onShowMenu: (task: DownloadTask) => void;
+  onOpenUrl: (url: string) => void;
 }) {
   const isActive = ['queued', 'resolving', 'downloading', 'merging', 'publishing'].includes(task.status);
   const isFailed = task.status === 'failed';
@@ -575,7 +650,19 @@ function TaskCard({
   const statusText = getTaskStatusText(task.status);
 
   return (
-    <View style={[styles.taskCard, isFailed && styles.taskCardFailed, isCompleted && styles.taskCardCompleted]}>
+    <Pressable
+      onPress={() => onShowDetails(task)}
+      onLongPress={() => onShowMenu(task)}
+      delayLongPress={450}
+      style={({ pressed }) => [
+        styles.taskCard,
+        isFailed && styles.taskCardFailed,
+        isCompleted && styles.taskCardCompleted,
+        pressed && styles.pressedState,
+      ]}
+      accessibilityLabel={task.title ?? task.url}
+      accessibilityHint="点击查看详情，长按打开操作菜单"
+    >
       <View style={styles.taskTopRow}>
         <PlatformChip platform={task.platform} />
         <View style={styles.taskStatusContainer}>
@@ -584,8 +671,17 @@ function TaskCard({
         </View>
       </View>
 
-      <Text style={styles.taskTitle} numberOfLines={2}>{task.title ?? task.url}</Text>
-      {task.title && <Text style={styles.taskUrl} numberOfLines={1}>{task.url}</Text>}
+      {task.title && <Text style={styles.taskTitle} numberOfLines={1} ellipsizeMode="tail">{task.title}</Text>}
+      <Pressable
+        onPress={() => onOpenUrl(task.url)}
+        style={({ pressed }) => [styles.taskUrlButton, pressed && styles.pressedState]}
+        accessibilityRole="link"
+        accessibilityLabel="打开原始链接"
+      >
+        <Text style={task.title ? styles.taskUrl : styles.taskTitle} numberOfLines={1} ellipsizeMode="tail">
+          {task.url}
+        </Text>
+      </Pressable>
 
       <View style={styles.progressHost}>
         <ComposeHost {...nativeHostProps} style={styles.progressComposeHost}>
@@ -631,7 +727,7 @@ function TaskCard({
           <Text style={styles.taskError}>{task.errorMessage}</Text>
         </View>
       )}
-    </View>
+    </Pressable>
   );
 }
 
@@ -644,6 +740,7 @@ function SettingsScreen({
   proxyUrl,
   nativeReady,
   onChangeSettings,
+  onShowDetails,
   onShowHelp,
 }: {
   includeThumbnail: boolean;
@@ -654,6 +751,7 @@ function SettingsScreen({
   proxyUrl: string;
   nativeReady: boolean;
   onChangeSettings: (patch: Partial<MediaSaverSettings>) => void;
+  onShowDetails: (detail: SettingDetail) => void;
   onShowHelp: () => void;
 }) {
   return (
@@ -665,11 +763,19 @@ function SettingsScreen({
 
       <Text style={styles.groupLabel}>下载偏好</Text>
       <View style={styles.settingsCard}>
-        <SettingRow title="默认画质" description="最高 1080p，优先兼容 MP4" trailing={<Text style={styles.settingValue}>1080p</Text>} />
+        <SettingRow
+          title="默认画质"
+          description="最高 1080p，优先兼容 MP4"
+          value="1080p"
+          onLongPress={() => onShowDetails({ title: '默认画质', description: '最高 1080p，优先兼容 MP4', value: '1080p' })}
+          trailing={<Text style={styles.settingValue}>1080p</Text>}
+        />
         <SettingDivider />
         <SettingRow
           title="同时保存视频封面"
           description="图片帖按公开页面可见图片保存"
+          value={includeThumbnail ? '已开启' : '已关闭'}
+          onLongPress={() => onShowDetails({ title: '同时保存视频封面', description: '图片帖按公开页面可见图片保存', value: includeThumbnail ? '已开启' : '已关闭' })}
           trailing={(
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
@@ -688,7 +794,13 @@ function SettingsScreen({
           )}
         />
         <SettingDivider />
-        <SettingRow title="保存位置" description="Android 公共下载目录" trailing={<Text style={styles.settingValueSmall}>Download/MediaSaver</Text>} />
+        <SettingRow
+          title="保存位置"
+          description="Android 公共下载目录"
+          value="Download/MediaSaver"
+          onLongPress={() => onShowDetails({ title: '保存位置', description: 'Android 公共下载目录', value: 'Download/MediaSaver' })}
+          trailing={<Text style={styles.settingValueSmall} numberOfLines={1} ellipsizeMode="tail">Download/MediaSaver</Text>}
+        />
       </View>
 
       <Text style={styles.groupLabel}>任务清理</Text>
@@ -696,6 +808,8 @@ function SettingsScreen({
         <SettingRow
           title="清理时默认删除文件"
           description="确认清理已下载任务时，默认勾选公共下载文件"
+          value={deleteFilesByDefault ? '已开启' : '已关闭'}
+          onLongPress={() => onShowDetails({ title: '清理时默认删除文件', description: '确认清理已下载任务时，默认勾选公共下载文件', value: deleteFilesByDefault ? '已开启' : '已关闭' })}
           trailing={(
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
@@ -717,6 +831,8 @@ function SettingsScreen({
         <SettingRow
           title="清理时默认删除任务记录"
           description="确认清理已下载任务时，默认勾选任务记录"
+          value={deleteTasksByDefault ? '已开启' : '已关闭'}
+          onLongPress={() => onShowDetails({ title: '清理时默认删除任务记录', description: '确认清理已下载任务时，默认勾选任务记录', value: deleteTasksByDefault ? '已开启' : '已关闭' })}
           trailing={(
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
@@ -741,6 +857,8 @@ function SettingsScreen({
         <SettingRow
           title="下载服务使用系统 VPN"
           description={useSystemVpn ? '跟随本机 VPN 路由访问解析和下载服务' : '尝试绑定非 VPN 网络直连，可能受系统网络策略影响'}
+          value={useSystemVpn ? '已开启' : '已关闭'}
+          onLongPress={() => onShowDetails({ title: '下载服务使用系统 VPN', description: useSystemVpn ? '跟随本机 VPN 路由访问解析和下载服务' : '尝试绑定非 VPN 网络直连，可能受系统网络策略影响', value: useSystemVpn ? '已开启' : '已关闭' })}
           trailing={(
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
@@ -755,6 +873,8 @@ function SettingsScreen({
         <SettingRow
           title="手动代理"
           description="仅作用于下载服务，支持 HTTP 和 SOCKS5 代理"
+          value={proxyEnabled ? proxyUrl || '已开启，尚未填写地址' : '已关闭'}
+          onLongPress={() => onShowDetails({ title: '手动代理', description: '仅作用于下载服务，支持 HTTP 和 SOCKS5 代理', value: proxyEnabled ? proxyUrl || '已开启，尚未填写地址' : '已关闭' })}
           trailing={(
             <ComposeHost {...nativeHostProps} matchContents style={styles.switchHost}>
               <ComposeSwitch
@@ -877,20 +997,29 @@ function ProxyUrlField({ value, onChange }: { value: string; onChange: (value: s
 function SettingRow({
   title,
   description,
+  onLongPress,
   trailing,
 }: {
   title: string;
   description: string;
+  value?: string;
+  onLongPress?: () => void;
   trailing: React.ReactNode;
 }) {
   return (
-    <View style={styles.settingRow}>
+    <Pressable
+      onLongPress={onLongPress}
+      delayLongPress={450}
+      disabled={!onLongPress}
+      style={({ pressed }) => [styles.settingRow, pressed && onLongPress && styles.pressedState]}
+      accessibilityHint={onLongPress ? '长按查看详情' : undefined}
+    >
       <View style={styles.settingCopy}>
-        <Text style={styles.settingTitle}>{title}</Text>
-        <Text style={styles.settingDescription}>{description}</Text>
+        <Text style={styles.settingTitle} numberOfLines={1} ellipsizeMode="tail">{title}</Text>
+        <Text style={styles.settingDescription} numberOfLines={1} ellipsizeMode="tail">{description}</Text>
       </View>
       {trailing}
-    </View>
+    </Pressable>
   );
 }
 
@@ -958,7 +1087,7 @@ function AppNavigationBar({
               accessibilityState={{ selected }}
               accessibilityLabel={item.label}
             >
-              <NativeIcon source={item.icon} tint={selected ? theme.onPrimaryContainer : theme.onSurfaceVariant} />
+              <NativeIcon source={item.icon} tint={selected ? theme.onPrimary : theme.onSurfaceVariant} />
               <Text style={[styles.floatingNavigationLabel, selected && styles.floatingNavigationLabelSelected]}>
                 {item.label}
               </Text>
@@ -1088,6 +1217,207 @@ function HelpStep({ number, title, description }: { number: string; title: strin
   );
 }
 
+function TaskActionSheet({
+  task,
+  onClose,
+  onShowDetails,
+  onOpenUrl,
+  onCancel,
+  onRetry,
+  onDelete,
+}: {
+  task: DownloadTask | null;
+  onClose: () => void;
+  onShowDetails: (task: DownloadTask) => void;
+  onOpenUrl: (url: string) => void;
+  onCancel: (task: DownloadTask) => void;
+  onRetry: (task: DownloadTask) => void;
+  onDelete: (task: DownloadTask) => void;
+}) {
+  if (!task) return null;
+
+  const isActive = ACTIVE_TASK_STATUSES.includes(task.status);
+  const isFailed = task.status === 'failed';
+  const run = (action: () => void) => {
+    onClose();
+    action();
+  };
+
+  return (
+    <Modal visible transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.taskMenuBackdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭任务菜单" />
+        <View style={styles.taskMenuSheet}>
+          <View style={styles.taskMenuHandle} />
+          <Text style={styles.taskMenuTitle} numberOfLines={1} ellipsizeMode="tail">
+            {task.title ?? task.url}
+          </Text>
+          <Text style={styles.taskMenuSubtitle} numberOfLines={1} ellipsizeMode="tail">
+            {getPlatformLabel(task.platform)} · {getTaskStatusText(task.status)}
+          </Text>
+
+          <View style={styles.taskMenuActions}>
+            <TaskMenuAction
+              icon={ICONS.info}
+              label="查看任务详情"
+              onPress={() => run(() => onShowDetails(task))}
+            />
+            <TaskMenuAction
+              icon={ICONS.link}
+              label="打开原始链接"
+              onPress={() => run(() => void onOpenUrl(task.url))}
+            />
+            {isActive && (
+              <TaskMenuAction
+                icon={ICONS.error}
+                label="取消下载"
+                onPress={() => run(() => void onCancel(task))}
+              />
+            )}
+            {isFailed && (
+              <TaskMenuAction
+                icon={ICONS.refresh}
+                label="重试下载"
+                onPress={() => run(() => void onRetry(task))}
+              />
+            )}
+            <TaskMenuAction
+              icon={ICONS.error}
+              label={isActive ? '取消并删除当前任务' : '删除当前任务'}
+              destructive
+              onPress={() => onDelete(task)}
+            />
+          </View>
+
+          <Pressable onPress={onClose} style={styles.taskMenuCancel} accessibilityRole="button">
+            <Text style={styles.taskMenuCancelText}>取消</Text>
+          </Pressable>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function TaskMenuAction({
+  icon,
+  label,
+  onPress,
+  destructive = false,
+}: {
+  icon: number;
+  label: string;
+  onPress: () => void;
+  destructive?: boolean;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.taskMenuAction,
+        destructive && styles.taskMenuActionDestructive,
+        pressed && styles.pressedState,
+      ]}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+    >
+      <NativeIcon source={icon} tint={destructive ? theme.onErrorContainer : theme.primary} />
+      <Text style={[styles.taskMenuActionText, destructive && styles.taskMenuActionTextDestructive]}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function DetailsDialog({
+  request,
+  onClose,
+  onOpenUrl,
+}: {
+  request: DetailRequest | null;
+  onClose: () => void;
+  onOpenUrl: (url: string) => void;
+}) {
+  if (!request) return null;
+
+  const isTask = request.kind === 'task';
+  const task = isTask ? request.task : null;
+  const setting = !isTask ? request.detail : null;
+  const output = task?.outputUris?.length
+    ? task.outputUris.join('\n')
+    : task?.outputUri;
+
+  return (
+    <Modal visible transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.modalBackdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="关闭详情" />
+        <View style={styles.dialogCard}>
+          <View style={styles.dialogHeader}>
+            <View style={styles.dialogHeadingCopy}>
+              <Text style={styles.dialogTitle}>{isTask ? '任务详情' : setting?.title}</Text>
+              <Text style={styles.dialogSubtitle}>{isTask ? '原始信息与下载状态' : '完整设置说明'}</Text>
+            </View>
+            <Pressable onPress={onClose} style={styles.dialogCloseButton} accessibilityRole="button" accessibilityLabel="关闭">
+              <Text style={styles.dialogCloseText}>×</Text>
+            </Pressable>
+          </View>
+
+          <ScrollView style={styles.detailsScroll} contentContainerStyle={styles.detailsScrollContent}>
+            {task ? (
+              <>
+                <DetailRow label="平台" value={getPlatformLabel(task.platform)} />
+                <DetailRow label="状态" value={getTaskStatusText(task.status)} />
+                {task.title && <DetailRow label="标题" value={task.title} />}
+                <DetailLinkRow label="原始链接" value={task.url} onPress={() => onOpenUrl(task.url)} />
+                <DetailRow label="创建时间" value={formatTaskDate(task.createdAt)} />
+                <DetailRow label="更新时间" value={formatTaskDate(task.updatedAt)} />
+                {output && <DetailRow label="保存文件" value={output} />}
+                {task.errorMessage && <DetailRow label="错误信息" value={task.errorMessage} valueStyle={styles.detailsErrorValue} />}
+              </>
+            ) : (
+              <>
+                <DetailRow label="当前值" value={setting?.value ?? '—'} />
+                <DetailRow label="说明" value={setting?.description ?? ''} />
+              </>
+            )}
+          </ScrollView>
+
+          <SecondaryButton label="关闭" icon={ICONS.checkCircle} onPress={onClose} />
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function DetailRow({
+  label,
+  value,
+  valueStyle,
+}: {
+  label: string;
+  value: string;
+  valueStyle?: object;
+}) {
+  return (
+    <View style={styles.detailsRow}>
+      <Text style={styles.detailsLabel}>{label}</Text>
+      <Text selectable style={[styles.detailsValue, valueStyle]}>{value}</Text>
+    </View>
+  );
+}
+
+function DetailLinkRow({ label, value, onPress }: { label: string; value: string; onPress: () => void }) {
+  return (
+    <View style={styles.detailsRow}>
+      <Text style={styles.detailsLabel}>{label}</Text>
+      <Pressable onPress={onPress} accessibilityRole="link" accessibilityLabel="打开原始链接">
+        <Text selectable style={styles.detailsLink}>{value}</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function formatTaskDate(value: number) {
+  return new Date(value).toLocaleString();
+}
+
 function CleanupDialog({
   request,
   deleteFilesByDefault,
@@ -1109,7 +1439,7 @@ function CleanupDialog({
 
   useEffect(() => {
     if (!request) return;
-    setDeleteFiles(request.kind === 'downloaded' && deleteFilesByDefault);
+    setDeleteFiles(request.kind !== 'failed' && deleteFilesByDefault);
     setDeleteRecords(request.kind === 'failed' || deleteTasksByDefault);
     setValidationMessage(null);
   }, [deleteFilesByDefault, deleteTasksByDefault, request]);
@@ -1117,6 +1447,7 @@ function CleanupDialog({
   if (!request) return null;
 
   const isFailed = request.kind === 'failed';
+  const isSingle = request.kind === 'single';
   const count = request.taskIds.length;
   const confirm = () => {
     if (!isFailed && !deleteFiles && !deleteRecords) {
@@ -1133,8 +1464,8 @@ function CleanupDialog({
         <View style={styles.dialogCard}>
           <View style={styles.dialogHeader}>
             <View style={styles.dialogHeadingCopy}>
-              <Text style={styles.dialogTitle}>{isFailed ? '清理失败任务' : '清理已下载任务'}</Text>
-              <Text style={styles.dialogSubtitle}>共 {count} 个任务</Text>
+              <Text style={styles.dialogTitle}>{isFailed ? '清理失败任务' : isSingle ? '删除当前任务' : '清理已下载任务'}</Text>
+              <Text style={styles.dialogSubtitle}>{isSingle ? '选择是否同时删除本地文件' : `共 ${count} 个任务`}</Text>
             </View>
             <Pressable onPress={onClose} style={styles.dialogCloseButton} accessibilityRole="button" accessibilityLabel="关闭">
               <Text style={styles.dialogCloseText}>×</Text>
@@ -1148,7 +1479,9 @@ function CleanupDialog({
             </View>
           ) : (
             <>
-              <Text style={styles.dialogBody}>请选择这次清理要处理的内容。默认选项可以在设置中修改。</Text>
+              <Text style={styles.dialogBody}>
+                {isSingle ? '请选择要删除的内容。默认选项可以在设置中修改。' : '请选择这次清理要处理的内容。默认选项可以在设置中修改。'}
+              </Text>
               <DialogSwitchRow
                 title="删除下载文件"
                 description="同时删除 Download/MediaSaver 中的文件"
@@ -1171,7 +1504,7 @@ function CleanupDialog({
             </Pressable>
             <View style={styles.dialogConfirmHost}>
               <PrimaryButton
-                label={isCleaning ? '正在清理…' : '确认清理'}
+                label={isCleaning ? '正在处理…' : isSingle ? '确认删除' : '确认清理'}
                 icon={ICONS.error}
                 onPress={confirm}
                 disabled={isCleaning}
@@ -1366,10 +1699,8 @@ function createStyles(currentTheme: AppTheme) {
   sectionStep: { color: theme.primary, fontSize: 12, lineHeight: 16, fontWeight: '700' },
   inputCard: {
     padding: spacing.lg,
-    borderRadius: shapes.large,
-    borderWidth: 1,
-    borderColor: theme.outlineVariant,
-    backgroundColor: theme.surfaceContainerLowest,
+    borderRadius: shapes.extraLarge,
+    backgroundColor: currentTheme.surfaceContainerLow,
   },
   inputCardHeader: { minHeight: 40, marginBottom: spacing.sm, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   inputCardTitle: { color: theme.onSurface, fontSize: 14, lineHeight: 20, fontWeight: '600' },
@@ -1389,7 +1720,7 @@ function createStyles(currentTheme: AppTheme) {
   resultSection: { marginTop: spacing.xl },
   resultHeading: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md },
   resultCount: { minWidth: 24, height: 24, borderRadius: 12, marginLeft: spacing.sm, paddingHorizontal: 6, textAlign: 'center', textAlignVertical: 'center', color: theme.onPrimaryContainer, backgroundColor: theme.primaryContainer, fontSize: 12, fontWeight: '700' },
-  linkCard: { borderRadius: shapes.large, borderWidth: 1, borderColor: theme.outlineVariant, backgroundColor: theme.surfaceContainerLowest, paddingHorizontal: spacing.lg },
+  linkCard: { borderRadius: shapes.extraLarge, backgroundColor: currentTheme.surfaceContainerLow, paddingHorizontal: spacing.lg },
   linkRow: { minHeight: 72, flexDirection: 'row', alignItems: 'center' },
   dividedRow: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: theme.outlineVariant },
   linkIconContainer: { width: 40, height: 40, borderRadius: 12, alignItems: 'center', justifyContent: 'center', marginRight: spacing.md },
@@ -1400,12 +1731,12 @@ function createStyles(currentTheme: AppTheme) {
   noticeCard: { minHeight: 56, marginTop: spacing.md, padding: spacing.md, borderRadius: shapes.medium, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.warningContainer },
   noticeText: { flex: 1, color: theme.onWarningContainer, fontSize: 13, lineHeight: 18, marginLeft: spacing.sm },
   navigationOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 88, paddingHorizontal: spacing.sm, paddingBottom: spacing.sm, alignItems: 'center', justifyContent: 'flex-end', zIndex: 10 },
-  floatingNavigationBar: { alignSelf: 'center', maxWidth: '100%', marginHorizontal: spacing.sm, height: 60, padding: 4, borderRadius: 30, borderWidth: 1, borderColor: currentTheme.outlineVariant, overflow: 'hidden', flexDirection: 'row', alignItems: 'center' },
+  floatingNavigationBar: { alignSelf: 'center', maxWidth: '100%', marginHorizontal: spacing.sm, height: 60, padding: 4, borderRadius: 30, borderWidth: 0, overflow: 'hidden', flexDirection: 'row', alignItems: 'center' },
   floatingNavigationTint: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
   floatingNavigationItem: { position: 'relative', flexGrow: 0, flexShrink: 0, minWidth: 92, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs },
-  floatingNavigationItemSelected: { backgroundColor: theme.primaryContainer },
+  floatingNavigationItemSelected: { backgroundColor: withAlpha(currentTheme.primary, '80') },
   floatingNavigationLabel: { color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 14, fontWeight: '700', marginTop: 1 },
-  floatingNavigationLabelSelected: { color: theme.onPrimaryContainer, fontWeight: '700' },
+  floatingNavigationLabelSelected: { color: currentTheme.onPrimary, fontWeight: '700' },
   floatingNavigationBadge: { position: 'absolute', top: 1, right: 8, minWidth: 17, height: 17, paddingHorizontal: 4, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.error },
   floatingNavigationBadgeText: { color: theme.onError, fontSize: 10, lineHeight: 13, fontWeight: '700' },
   taskList: { padding: spacing.lg, paddingBottom: 140, flexGrow: 1 },
@@ -1418,18 +1749,19 @@ function createStyles(currentTheme: AppTheme) {
   taskCount: { color: theme.onPrimaryContainer, fontSize: 22, lineHeight: 26, fontWeight: '700' },
   taskCountLabel: { color: theme.onPrimaryContainer, fontSize: 10, lineHeight: 14, marginTop: 1 },
   taskActionsRow: { marginBottom: spacing.lg, flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
-  taskBulkAction: { minHeight: 40, paddingHorizontal: spacing.md, borderWidth: 1, borderColor: theme.outlineVariant, borderRadius: shapes.full, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.surfaceContainerLowest },
+  taskBulkAction: { minHeight: 40, paddingHorizontal: spacing.md, borderRadius: shapes.full, flexDirection: 'row', alignItems: 'center', backgroundColor: currentTheme.surfaceContainer },
   taskBulkActionText: { color: theme.primary, fontSize: 12, lineHeight: 16, fontWeight: '700', marginLeft: spacing.xs },
   pressedState: { opacity: 0.72 },
-  taskCard: { padding: spacing.lg, borderRadius: shapes.large, borderWidth: 1, borderColor: theme.outlineVariant, backgroundColor: theme.surfaceContainerLowest },
-  taskCardFailed: { borderColor: theme.errorContainer },
-  taskCardCompleted: { borderColor: theme.successContainer },
+  taskCard: { padding: spacing.lg, borderRadius: shapes.extraLarge, backgroundColor: currentTheme.surfaceContainerLow, overflow: 'hidden' },
+  taskCardFailed: { backgroundColor: withAlpha(currentTheme.errorContainer, '66') },
+  taskCardCompleted: { backgroundColor: withAlpha(currentTheme.successContainer, '66') },
   taskTopRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   taskStatusContainer: { flexDirection: 'row', alignItems: 'center' },
   taskStatus: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, fontWeight: '600', marginLeft: spacing.sm },
   errorText: { color: theme.error },
   successText: { color: theme.success },
-  taskTitle: { color: theme.onSurface, fontSize: 15, lineHeight: 21, fontWeight: '600', marginTop: spacing.lg },
+  taskTitle: { color: theme.onSurface, fontSize: 15, lineHeight: 21, fontWeight: '600', marginTop: spacing.md },
+  taskUrlButton: { minWidth: 0, alignSelf: 'stretch' },
   taskUrl: { color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 16, marginTop: 3 },
   progressHost: { height: 8, marginTop: spacing.lg },
   progressComposeHost: { flex: 1, width: '100%' },
@@ -1446,14 +1778,14 @@ function createStyles(currentTheme: AppTheme) {
   emptyText: { color: theme.onSurfaceVariant, fontSize: 13, lineHeight: 18, textAlign: 'center', marginTop: spacing.sm },
   settingsContent: { padding: spacing.lg, paddingBottom: 140 },
   groupLabel: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700', marginBottom: spacing.sm, marginTop: spacing.md },
-  settingsCard: { borderRadius: shapes.large, borderWidth: 1, borderColor: theme.outlineVariant, backgroundColor: theme.surfaceContainerLowest, paddingHorizontal: spacing.lg },
-  settingRow: { minHeight: 76, flexDirection: 'row', alignItems: 'center' },
+  settingsCard: { borderRadius: shapes.extraLarge, backgroundColor: currentTheme.surfaceContainerLow, paddingHorizontal: spacing.lg, overflow: 'hidden' },
+  settingRow: { minHeight: 68, flexDirection: 'row', alignItems: 'center' },
   settingCopy: { flex: 1, paddingRight: spacing.md },
   settingTitle: { color: theme.onSurface, fontSize: 15, lineHeight: 20, fontWeight: '600' },
-  settingDescription: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 17, marginTop: 3 },
+  settingDescription: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: 3 },
   settingValue: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700' },
   settingValueSmall: { maxWidth: 128, color: theme.onSurfaceVariant, fontSize: 11, lineHeight: 16, fontWeight: '600', textAlign: 'right' },
-  settingDivider: { height: StyleSheet.hairlineWidth, backgroundColor: theme.outlineVariant },
+  settingDivider: { height: StyleSheet.hairlineWidth, backgroundColor: currentTheme.surfaceContainerHigh },
   switchHost: { width: 52, height: 32 },
   proxyFieldSection: { paddingVertical: spacing.lg },
   proxyFieldHost: { width: '100%', height: 64 },
@@ -1472,6 +1804,25 @@ function createStyles(currentTheme: AppTheme) {
   aboutText: { color: theme.onPrimaryContainer, fontSize: 12, lineHeight: 18, marginTop: spacing.lg },
   modalBackdrop: { flex: 1, padding: spacing.lg, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(25, 28, 32, 0.48)' },
   dialogCard: { width: '100%', maxWidth: 440, padding: spacing.xl, borderRadius: shapes.extraLarge, backgroundColor: theme.surfaceContainerLowest },
+  taskMenuBackdrop: { flex: 1, justifyContent: 'flex-end', backgroundColor: 'rgba(25, 28, 32, 0.48)' },
+  taskMenuSheet: { width: '100%', maxWidth: 560, alignSelf: 'center', padding: spacing.lg, paddingBottom: spacing.xl, borderTopLeftRadius: shapes.extraLarge, borderTopRightRadius: shapes.extraLarge, backgroundColor: currentTheme.surfaceContainerLowest },
+  taskMenuHandle: { alignSelf: 'center', width: 36, height: 4, marginBottom: spacing.lg, borderRadius: 2, backgroundColor: currentTheme.outlineVariant },
+  taskMenuTitle: { color: currentTheme.onSurface, fontSize: 17, lineHeight: 23, fontWeight: '700' },
+  taskMenuSubtitle: { color: currentTheme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: spacing.xs },
+  taskMenuActions: { marginTop: spacing.lg, gap: spacing.sm },
+  taskMenuAction: { minHeight: 52, paddingHorizontal: spacing.md, borderRadius: shapes.large, flexDirection: 'row', alignItems: 'center', backgroundColor: currentTheme.surfaceContainer },
+  taskMenuActionDestructive: { backgroundColor: currentTheme.errorContainer },
+  taskMenuActionText: { color: currentTheme.onSurface, fontSize: 14, lineHeight: 20, fontWeight: '600', marginLeft: spacing.md },
+  taskMenuActionTextDestructive: { color: currentTheme.onErrorContainer },
+  taskMenuCancel: { minHeight: 48, marginTop: spacing.md, borderRadius: shapes.large, alignItems: 'center', justifyContent: 'center', backgroundColor: currentTheme.surfaceContainerHigh },
+  taskMenuCancelText: { color: currentTheme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700' },
+  detailsScroll: { maxHeight: 360, marginTop: spacing.lg },
+  detailsScrollContent: { paddingBottom: spacing.sm },
+  detailsRow: { marginBottom: spacing.lg },
+  detailsLabel: { color: theme.primary, fontSize: 12, lineHeight: 16, fontWeight: '700' },
+  detailsValue: { color: theme.onSurface, fontSize: 14, lineHeight: 20, marginTop: spacing.xs },
+  detailsLink: { color: theme.primary, fontSize: 14, lineHeight: 20, marginTop: spacing.xs, textDecorationLine: 'underline' },
+  detailsErrorValue: { color: theme.error },
   dialogHeader: { flexDirection: 'row', alignItems: 'flex-start' },
   dialogHeadingCopy: { flex: 1, paddingRight: spacing.md },
   dialogTitle: { color: theme.onSurface, fontSize: 22, lineHeight: 28, fontWeight: '700' },
