@@ -1,15 +1,26 @@
 {
   "expo": {
-    "name": "app",
-    "slug": "app",
+    "name": "MediaSaver",
+    "slug": "mediasaver",
     "version": "1.0.0",
+    "scheme": "mediasaver",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.owocc.mediasaver"
     },
     "android": {
+      "package": "com.owocc.mediasaver",
+      "minSdkVersion": 29,
+      "permissions": [
+        "INTERNET",
+        "WAKE_LOCK",
+        "FOREGROUND_SERVICE",
+        "FOREGROUND_SERVICE_DATA_SYNC",
+        "POST_NOTIFICATIONS"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -18,6 +29,21 @@
       },
       "predictiveBackGestureEnabled": false
     },
+    "plugins": [
+      [
+        "expo-share-intent",
+        {
+          "androidIntentFilters": [
+            "text/*"
+          ],
+          "androidMainActivityAttributes": {
+            "android:launchMode": "singleTask"
+          }
+        }
+      ],
+      "expo-notifications",
+      "./plugins/withMediaDownloaderAndroid"
+    ],
     "web": {
       "favicon": "./assets/favicon.png"
     }
