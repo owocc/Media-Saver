@@ -5,9 +5,8 @@ import {
   Host as ComposeHost,
   Icon as ComposeIcon,
   LinearProgressIndicator,
-  NavigationBar,
-  NavigationBarItem,
   OutlinedButton,
+  TextField as ComposeTextField,
   OutlinedTextField,
   Switch as ComposeSwitch,
   Text as ComposeText,
@@ -18,6 +17,7 @@ import { fillMaxWidth } from '@expo/ui/jetpack-compose/modifiers';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FlatList,
+  Image,
   KeyboardAvoidingView,
   Modal,
   StatusBar as RNStatusBar,
@@ -50,7 +50,7 @@ import type { DownloadTask, ExtractedLink, MediaSaverSettings, SupportedPlatform
 
 type Tab = 'home' | 'tasks' | 'settings';
 
-const EMPTY_TEXT = '粘贴抖音、B站、X 或 YouTube 的分享文案';
+const EMPTY_TEXT = '粘贴分享文案或链接';
 
 const ICONS = {
   home: require('./assets/icons/home.xml') as number,
@@ -287,33 +287,10 @@ export default function App() {
     }
   };
 
-  const pageTitle = activeTab === 'home' ? 'MediaSaver' : activeTab === 'tasks' ? '下载任务' : '设置';
-  const pageSubtitle = activeTab === 'home'
-    ? '公开内容 · 本地下载队列'
-    : nativeReady
-      ? '本地下载核心已连接'
-      : '需要安装 Development Build';
-
   return (
     <View style={styles.safeArea}>
       <StatusBar style="dark" />
       <View style={styles.appShell}>
-        <View style={styles.topAppBar}>
-          <View style={styles.brandIconContainer}>
-            <ComposeHost {...nativeHostProps} matchContents style={styles.brandIconHost}>
-              <ComposeIcon source={ICONS.download} size={22} tint={theme.primary} contentDescription="MediaSaver" />
-            </ComposeHost>
-          </View>
-          <View style={styles.topAppBarCopy}>
-            <Text style={styles.topAppBarTitle}>{pageTitle}</Text>
-            <Text style={styles.topAppBarSubtitle}>{pageSubtitle}</Text>
-          </View>
-          <View style={styles.connectionPill} accessibilityLabel={nativeReady ? '下载核心已连接' : '下载核心未连接'}>
-            <View style={[styles.connectionDot, nativeReady ? styles.connectionOnline : styles.connectionOffline]} />
-            <Text style={styles.connectionText}>{nativeReady ? '就绪' : '离线'}</Text>
-          </View>
-        </View>
-
         <View style={styles.content}>
           {activeTab === 'home' && (
             <HomeScreen
@@ -323,7 +300,6 @@ export default function App() {
               onChangeInput={setInput}
               onSubmit={handlePaste}
               onReadClipboard={handleReadClipboard}
-              onShowHelp={() => setHelpVisible(true)}
             />
           )}
           {activeTab === 'tasks' && (
@@ -377,7 +353,6 @@ function HomeScreen({
   onChangeInput,
   onSubmit,
   onReadClipboard,
-  onShowHelp,
 }: {
   input: string;
   isSubmitting: boolean;
@@ -385,9 +360,7 @@ function HomeScreen({
   onChangeInput: (value: string) => void;
   onSubmit: () => void;
   onReadClipboard: () => void;
-  onShowHelp: () => void;
 }) {
-  const links = useMemo(() => extractSupportedLinks(input), [input]);
   const nativeInputState = useNativeState(input);
 
   useEffect(() => {
@@ -398,118 +371,65 @@ function HomeScreen({
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
-      <ScrollView contentContainerStyle={styles.homeContent} keyboardShouldPersistTaps="handled">
-        <View style={styles.heroCard}>
-          <View style={styles.heroHeaderRow}>
-            <View style={styles.heroIconContainer}>
-              <ComposeHost {...nativeHostProps} matchContents style={styles.heroIconHost}>
-                <ComposeIcon source={ICONS.download} size={28} tint={theme.primary} contentDescription="下载" />
-              </ComposeHost>
-            </View>
-            <View style={styles.heroHeadingCopy}>
-              <Text style={styles.heroEyebrow}>快速保存</Text>
-              <Text style={styles.heroTitle}>把链接交给我</Text>
+      <ScrollView contentContainerStyle={styles.centeredHomeContent} keyboardShouldPersistTaps="handled">
+        <View style={styles.centeredHomeColumn}>
+          <Image
+            source={require('./assets/mediasaver-icon-green.png')}
+            style={styles.homeLogo}
+            resizeMode="contain"
+            accessibilityLabel="MediaSaver Logo"
+          />
+
+          <View style={styles.minimalInputBlock}>
+            <ComposeHost {...nativeHostProps} style={styles.filledTextFieldHost}>
+              <ComposeTextField
+                value={nativeInputState}
+                onValueChange={onChangeInput}
+                minLines={6}
+                maxLines={8}
+                keyboardOptions={{
+                  capitalization: 'none',
+                  autoCorrectEnabled: false,
+                  keyboardType: 'text',
+                  imeAction: 'done',
+                }}
+                textStyle={{ fontSize: 16, lineHeight: 24, color: theme.onSurface }}
+                colors={{
+                  focusedTextColor: theme.onSurface,
+                  unfocusedTextColor: theme.onSurface,
+                  focusedContainerColor: theme.surfaceContainerHigh,
+                  unfocusedContainerColor: theme.surfaceContainerHigh,
+                  focusedIndicatorColor: theme.primary,
+                  unfocusedIndicatorColor: theme.surfaceContainerHigh,
+                  focusedLabelColor: theme.primary,
+                  unfocusedLabelColor: theme.onSurfaceVariant,
+                  focusedPlaceholderColor: theme.onSurfaceVariant,
+                  unfocusedPlaceholderColor: theme.onSurfaceVariant,
+                }}
+              >
+                <ComposeTextField.Placeholder>
+                  <ComposeText color={theme.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
+                    {EMPTY_TEXT}
+                  </ComposeText>
+                </ComposeTextField.Placeholder>
+              </ComposeTextField>
+            </ComposeHost>
+
+            <View style={styles.minimalActionsRow}>
+              <ClipboardButton onPress={onReadClipboard} fullWidth />
+              <PrimaryButton
+                label={isSubmitting ? '正在加入…' : '开始下载'}
+                icon={ICONS.download}
+                onPress={onSubmit}
+                disabled={isSubmitting}
+                compact
+                inline
+              />
             </View>
           </View>
-          <Text style={styles.heroDescription}>
-            分享链接或粘贴完整文案，MediaSaver 会自动识别并加入本地下载队列。
-          </Text>
+
+          {notice && <InlineNotice message={notice} />}
         </View>
-
-        <View style={styles.sectionHeading}>
-          <View>
-            <Text style={styles.sectionTitle}>新建下载</Text>
-            <Text style={styles.sectionSubtitle}>支持分享文案中的多个链接</Text>
-          </View>
-          <Text style={styles.sectionStep}>01</Text>
-        </View>
-
-        <View style={styles.inputCard}>
-          <View style={styles.inputCardHeader}>
-            <Text style={styles.inputCardTitle}>分享文案或链接</Text>
-            <ClipboardButton onPress={onReadClipboard} />
-          </View>
-          <ComposeHost
-            {...nativeHostProps}
-            style={styles.nativeTextFieldHost}
-          >
-            <OutlinedTextField
-              value={nativeInputState}
-              onValueChange={onChangeInput}
-              minLines={5}
-              maxLines={5}
-              keyboardOptions={{
-                capitalization: 'none',
-                autoCorrectEnabled: false,
-                keyboardType: 'text',
-                imeAction: 'done',
-              }}
-              textStyle={{ fontSize: 16, lineHeight: 24, color: theme.onSurface }}
-              colors={{
-                focusedTextColor: theme.onSurface,
-                unfocusedTextColor: theme.onSurface,
-                focusedContainerColor: theme.surfaceContainerLowest,
-                unfocusedContainerColor: theme.surfaceContainerLowest,
-                focusedIndicatorColor: theme.primary,
-                unfocusedIndicatorColor: theme.outline,
-                focusedLabelColor: theme.primary,
-                unfocusedLabelColor: theme.onSurfaceVariant,
-                focusedPlaceholderColor: theme.onSurfaceVariant,
-                unfocusedPlaceholderColor: theme.onSurfaceVariant,
-              }}
-            >
-              <OutlinedTextField.Label>
-                <ComposeText color={theme.onSurfaceVariant} style={{ typography: 'bodySmall' }}>
-                  分享文案或链接
-                </ComposeText>
-              </OutlinedTextField.Label>
-              <OutlinedTextField.Placeholder>
-                <ComposeText color={theme.onSurfaceVariant} style={{ typography: 'bodyLarge' }}>
-                  {EMPTY_TEXT}
-                </ComposeText>
-              </OutlinedTextField.Placeholder>
-            </OutlinedTextField>
-          </ComposeHost>
-
-          <View style={styles.inputMetaRow}>
-            <View style={styles.detectedMeta}>
-              <View style={[styles.detectedDot, links.length > 0 && styles.detectedDotActive]} />
-              <Text style={styles.detectedText}>
-                {links.length > 0 ? `已识别 ${links.length} 个链接` : '等待识别链接'}
-              </Text>
-            </View>
-            <Text style={styles.inputHint}>自动匹配平台</Text>
-          </View>
-
-          <PrimaryButton label={isSubmitting ? '正在加入…' : '开始下载'} icon={ICONS.download} onPress={onSubmit} disabled={isSubmitting} />
-        </View>
-
-        {links.length > 0 && (
-          <View style={styles.resultSection}>
-            <View style={styles.resultHeading}>
-              <Text style={styles.sectionTitle}>识别结果</Text>
-              <Text style={styles.resultCount}>{links.length}</Text>
-            </View>
-            <View style={styles.linkCard}>
-              {links.map((link, index) => (
-                <View key={link.url} style={[styles.linkRow, index < links.length - 1 && styles.dividedRow]}>
-                  <View style={[styles.linkIconContainer, { backgroundColor: withAlpha(getPlatformColor(link.platform), '20') }]}>
-                    <NativeIcon source={ICONS.link} tint={getPlatformColor(link.platform)} />
-                  </View>
-                  <View style={styles.linkCopy}>
-                    <Text style={styles.linkPlatform}>{getPlatformLabel(link.platform)}</Text>
-                    <Text style={styles.linkUrl} numberOfLines={1}>{link.url}</Text>
-                  </View>
-                  <NativeIcon source={ICONS.checkCircle} tint={theme.success} />
-                </View>
-              ))}
-            </View>
-          </View>
-        )}
-
-        {notice && <InlineNotice message={notice} />}
-
-        <SecondaryButton label="使用帮助" icon={ICONS.info} onPress={onShowHelp} />
       </ScrollView>
     </KeyboardAvoidingView>
   );
@@ -966,41 +886,37 @@ function AppNavigationBar({
   ];
 
   return (
-    <View style={styles.navigationWrapper}>
-      <ComposeHost {...nativeHostProps} style={styles.navigationHost}>
-        <NavigationBar containerColor={theme.surfaceContainer} contentColor={theme.onSurfaceVariant}>
-          {items.map((item) => (
-            <NavigationBarItem
+    <View style={styles.navigationOverlay} pointerEvents="box-none">
+      <View style={styles.floatingNavigationBar}>
+        {items.map((item) => {
+          const selected = activeTab === item.tab;
+          const showBadge = item.tab === 'tasks' && activeTaskCount > 0;
+          return (
+            <Pressable
               key={item.tab}
-              selected={activeTab === item.tab}
-              onClick={() => onChangeTab(item.tab)}
-              alwaysShowLabel
-              colors={{
-                selectedIconColor: theme.onPrimaryContainer,
-                selectedTextColor: theme.onSurface,
-                selectedIndicatorColor: theme.primaryContainer,
-                unselectedIconColor: theme.onSurfaceVariant,
-                unselectedTextColor: theme.onSurfaceVariant,
-              }}
+              onPress={() => onChangeTab(item.tab)}
+              style={({ pressed }) => [
+                styles.floatingNavigationItem,
+                selected && styles.floatingNavigationItemSelected,
+                pressed && styles.pressedState,
+              ]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected }}
+              accessibilityLabel={item.label}
             >
-              <NavigationBarItem.Icon>
-                <ComposeIcon source={item.icon} size={24} />
-              </NavigationBarItem.Icon>
-              <NavigationBarItem.SelectedIcon>
-                <ComposeIcon source={item.icon} size={24} />
-              </NavigationBarItem.SelectedIcon>
-              <NavigationBarItem.Label>
-                <ComposeText style={{ typography: 'labelMedium' }}>{item.label}</ComposeText>
-              </NavigationBarItem.Label>
-            </NavigationBarItem>
-          ))}
-        </NavigationBar>
-      </ComposeHost>
-      {activeTaskCount > 0 && (
-        <View style={styles.navigationBadge} pointerEvents="none">
-          <Text style={styles.navigationBadgeText}>{activeTaskCount > 9 ? '9+' : activeTaskCount}</Text>
-        </View>
-      )}
+              <NativeIcon source={item.icon} tint={selected ? theme.onPrimaryContainer : theme.onSurfaceVariant} />
+              <Text style={[styles.floatingNavigationLabel, selected && styles.floatingNavigationLabelSelected]}>
+                {item.label}
+              </Text>
+              {showBadge && (
+                <View style={styles.floatingNavigationBadge} pointerEvents="none">
+                  <Text style={styles.floatingNavigationBadgeText}>{activeTaskCount > 9 ? '9+' : activeTaskCount}</Text>
+                </View>
+              )}
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -1011,15 +927,17 @@ function PrimaryButton({
   onPress,
   disabled = false,
   compact = false,
+  inline = false,
 }: {
   label: string;
   icon: number;
   onPress: () => void;
   disabled?: boolean;
   compact?: boolean;
+  inline?: boolean;
 }) {
   return (
-    <ComposeHost {...nativeHostProps} style={[styles.primaryButtonHost, compact && styles.compactButtonHost]}>
+    <ComposeHost {...nativeHostProps} style={[styles.primaryButtonHost, compact && styles.compactButtonHost, inline && styles.inlineButtonHost]}>
       <ComposeButton
         onClick={onPress}
         enabled={!disabled}
@@ -1058,9 +976,9 @@ function SecondaryButton({ label, icon, onPress }: { label: string; icon: number
   );
 }
 
-function ClipboardButton({ onPress }: { onPress: () => void }) {
+function ClipboardButton({ onPress, fullWidth = false }: { onPress: () => void; fullWidth?: boolean }) {
   return (
-    <ComposeHost {...nativeHostProps} style={styles.clipboardButtonHost}>
+    <ComposeHost {...nativeHostProps} style={[styles.clipboardButtonHost, fullWidth && styles.inlineClipboardButtonHost]}>
       <OutlinedButton
         onClick={onPress}
         colors={{
@@ -1335,6 +1253,18 @@ const styles = StyleSheet.create({
   connectionOnline: { backgroundColor: theme.success },
   connectionOffline: { backgroundColor: theme.warning },
   connectionText: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, fontWeight: '600' },
+  centeredHomeContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.xl,
+  },
+  centeredHomeColumn: { width: '100%', maxWidth: 520, alignItems: 'center' },
+  homeLogo: { width: 112, height: 112, borderRadius: 28, marginBottom: spacing.xl, backgroundColor: theme.surfaceContainerLowest },
+  minimalInputBlock: { width: '100%' },
+  filledTextFieldHost: { width: '100%', height: 176 },
+  minimalActionsRow: { marginTop: spacing.sm, flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   homeContent: { padding: spacing.lg, paddingBottom: spacing.xxl },
   heroCard: {
     padding: spacing.xl,
@@ -1396,8 +1326,10 @@ const styles = StyleSheet.create({
   inputHint: { color: theme.outline, fontSize: 12, lineHeight: 16 },
   primaryButtonHost: { width: '100%', height: 48, marginTop: spacing.sm },
   compactButtonHost: { height: 44, marginTop: 0 },
+  inlineButtonHost: { flex: 1, width: 0 },
   secondaryButtonHost: { width: '100%', height: 48, marginTop: spacing.lg },
   clipboardButtonHost: { width: 128, height: 40 },
+  inlineClipboardButtonHost: { flex: 1, width: 0, height: 44 },
   resultSection: { marginTop: spacing.xl },
   resultHeading: { flexDirection: 'row', alignItems: 'center', marginBottom: spacing.md },
   resultCount: { minWidth: 24, height: 24, borderRadius: 12, marginLeft: spacing.sm, paddingHorizontal: 6, textAlign: 'center', textAlignVertical: 'center', color: theme.onPrimaryContainer, backgroundColor: theme.primaryContainer, fontSize: 12, fontWeight: '700' },
@@ -1411,11 +1343,15 @@ const styles = StyleSheet.create({
   linkUrl: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, marginTop: 2 },
   noticeCard: { minHeight: 56, marginTop: spacing.md, padding: spacing.md, borderRadius: shapes.medium, flexDirection: 'row', alignItems: 'center', backgroundColor: theme.warningContainer },
   noticeText: { flex: 1, color: theme.onWarningContainer, fontSize: 13, lineHeight: 18, marginLeft: spacing.sm },
-  navigationWrapper: { height: 80, position: 'relative', backgroundColor: theme.surfaceContainer },
-  navigationHost: { flex: 1, width: '100%' },
-  navigationBadge: { position: 'absolute', top: 8, left: '50%', marginLeft: 18, minWidth: 18, height: 18, paddingHorizontal: 4, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.error },
-  navigationBadgeText: { color: theme.onError, fontSize: 10, lineHeight: 13, fontWeight: '700' },
-  taskList: { padding: spacing.lg, paddingBottom: spacing.xxl, flexGrow: 1 },
+  navigationOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, height: 88, paddingHorizontal: spacing.sm, paddingBottom: spacing.sm, alignItems: 'center', justifyContent: 'flex-end', zIndex: 10, elevation: 10 },
+  floatingNavigationBar: { alignSelf: 'center', maxWidth: '100%', height: 60, padding: 4, borderRadius: 30, borderWidth: 1, borderColor: 'rgba(196, 198, 208, 0.76)', flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(231, 232, 238, 0.94)', elevation: 6, shadowColor: '#191C20', shadowOpacity: 0.12, shadowRadius: 12, shadowOffset: { width: 0, height: 4 } },
+  floatingNavigationItem: { position: 'relative', flexGrow: 0, flexShrink: 0, minWidth: 92, height: 52, borderRadius: 26, alignItems: 'center', justifyContent: 'center', paddingHorizontal: spacing.xs },
+  floatingNavigationItemSelected: { backgroundColor: theme.primaryContainer },
+  floatingNavigationLabel: { color: theme.onSurfaceVariant, fontSize: 12, lineHeight: 16, fontWeight: '600', marginTop: 1 },
+  floatingNavigationLabelSelected: { color: theme.onPrimaryContainer, fontWeight: '700' },
+  floatingNavigationBadge: { position: 'absolute', top: 1, right: 8, minWidth: 17, height: 17, paddingHorizontal: 4, borderRadius: 9, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.error },
+  floatingNavigationBadgeText: { color: theme.onError, fontSize: 10, lineHeight: 13, fontWeight: '700' },
+  taskList: { padding: spacing.lg, paddingBottom: 140, flexGrow: 1 },
   pageHeader: { marginBottom: spacing.lg, flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between' },
   pageHeaderStandalone: { marginBottom: spacing.lg },
   pageHeaderCopy: { flex: 1, paddingRight: spacing.lg },
@@ -1451,7 +1387,7 @@ const styles = StyleSheet.create({
   emptyIconContainer: { width: 64, height: 64, borderRadius: 32, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.primaryContainer },
   emptyTitle: { color: theme.onSurface, fontSize: 18, lineHeight: 24, fontWeight: '600', marginTop: spacing.lg },
   emptyText: { color: theme.onSurfaceVariant, fontSize: 13, lineHeight: 18, textAlign: 'center', marginTop: spacing.sm },
-  settingsContent: { padding: spacing.lg, paddingBottom: spacing.xxl },
+  settingsContent: { padding: spacing.lg, paddingBottom: 140 },
   groupLabel: { color: theme.primary, fontSize: 14, lineHeight: 20, fontWeight: '700', marginBottom: spacing.sm, marginTop: spacing.md },
   settingsCard: { borderRadius: shapes.large, borderWidth: 1, borderColor: theme.outlineVariant, backgroundColor: theme.surfaceContainerLowest, paddingHorizontal: spacing.lg },
   settingRow: { minHeight: 76, flexDirection: 'row', alignItems: 'center' },
